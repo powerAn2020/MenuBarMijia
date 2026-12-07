@@ -45,6 +45,7 @@ import {
   isNewerVersion,
   parseLatestRelease,
   parseUpdateState,
+  selectPlatformInstallerAsset,
   serializeUpdateState,
   updateCheckDayKey,
 } from "../src/core/updateChecker.js";
@@ -269,6 +270,66 @@ describe("Windows WebView hardening (#29)", () => {
     assert.match(csp!, /default-src 'self'/);
     assert.match(csp!, /script-src 'self'/);
     assert.doesNotMatch(csp!, /unsafe-eval/);
+  });
+});
+
+describe("Linux AppImage updates", () => {
+  it("selects a signed AppImage for a Linux desktop user agent", () => {
+    const appImage = "MenuBarMijia-1.1.5-linux-x86_64.AppImage";
+    const armImage = "MenuBarMijia-1.1.5-linux-arm64.AppImage";
+    const base = "https://github.com/jryang1997/MenuBarMijia/releases/download/v1.1.5/";
+    const asset = selectPlatformInstallerAsset(
+      [
+        {
+          name: armImage,
+          size: 123,
+          browser_download_url: `${base}${armImage}`,
+          digest: `sha256:${"b".repeat(64)}`,
+        },
+        {
+          name: appImage,
+          size: 123,
+          browser_download_url: `${base}${appImage}`,
+          digest: `sha256:${"a".repeat(64)}`,
+        },
+        {
+          name: `${appImage}.ed25519.sig`,
+          size: 88,
+          browser_download_url: `${base}${appImage}.ed25519.sig`,
+        },
+      ],
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+    );
+    assert.equal(asset?.name, appImage);
+    assert.equal(asset?.signatureURL, `${base}${appImage}.ed25519.sig`);
+  });
+
+  it("matches .AppImage.sha256 and .AppImage.ed25519.sig sidecars without API digest", () => {
+    const appImage = "MenuBarMijia-1.1.5-linux-x86_64.AppImage";
+    const base = "https://github.com/jryang1997/MenuBarMijia/releases/download/v1.1.5/";
+    const asset = selectPlatformInstallerAsset(
+      [
+        {
+          name: appImage,
+          size: 123,
+          browser_download_url: `${base}${appImage}`,
+        },
+        {
+          name: `${appImage}.sha256`,
+          size: 96,
+          browser_download_url: `${base}${appImage}.sha256`,
+        },
+        {
+          name: `${appImage}.ed25519.sig`,
+          size: 88,
+          browser_download_url: `${base}${appImage}.ed25519.sig`,
+        },
+      ],
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+    );
+    assert.equal(asset?.name, appImage);
+    assert.equal(asset?.checksumURL, `${base}${appImage}.sha256`);
+    assert.equal(asset?.signatureURL, `${base}${appImage}.ed25519.sig`);
   });
 });
 

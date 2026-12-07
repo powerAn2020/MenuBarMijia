@@ -1,7 +1,7 @@
 [package]
 name = "menubarmijia-windows"
 version = "1.1.5"
-description = "MenuBarMijia for Windows 11 System Tray"
+description = "MenuBarMijia Tauri desktop tray client"
 authors = ["jryang1997"]
 edition = "2021"
 
@@ -9,17 +9,29 @@ edition = "2021"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = [] }
 tauri-plugin-global-shortcut = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
 ring = "0.17"
 tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 
-# Windows Credential Manager for tokens and API keys (#28).
+# Platform credential store for tokens and API keys (#28).
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["linux-native-sync-persistent"] }
+ksni = { version = "0.3", features = ["blocking"] }
+sherpa-onnx = "2.0.3"
+cpal = "0.18.2"
+bzip2 = "0.6"
+flate2 = "1.1"
+tar = "0.4"
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

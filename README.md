@@ -12,7 +12,7 @@ English | [简体中文](README.zh-CN.md)
 
 <p align="center">
   <b>Control your entire home right from your computer, without picking up your phone.</b><br>
-  A native macOS menu-bar app for Xiaomi / Mijia smart home devices, with a companion Windows 11 tray build.<br>
+  A native macOS menu-bar app for Xiaomi / Mijia smart home devices, with Tauri tray builds for Windows 11 and Linux Wayland.<br>
   Scan a QR code to connect directly to Mi Home without setting up Home Assistant. Features keyboard fuzzy search, push-to-talk voice, Mac event automation, and one-click undo.
 </p>
 
@@ -20,6 +20,7 @@ English | [简体中文](README.zh-CN.md)
   <a href="https://github.com/jryang1997/MenuBarMijia/releases/latest"><img src="https://img.shields.io/github/v/release/jryang1997/MenuBarMijia?color=0A84FF&label=release" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B-000000?logo=apple&logoColor=white" alt="macOS 14+">
   <img src="https://img.shields.io/badge/Windows_11-Tauri_v2-0078D4?logo=windows11&logoColor=white" alt="Windows 11">
+  <img src="https://img.shields.io/badge/Linux-Wayland-FCC624?logo=linux&logoColor=111111" alt="Linux Wayland">
   <img src="https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white" alt="Swift 6">
   <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
 </p>
@@ -99,14 +100,14 @@ Wondering whether the room is warmer than yesterday? On macOS, open a sensor to 
 
 ## Features & Platform Matrix
 
-The macOS version is built natively in Swift 6, while the Windows 11 client is an independent implementation using Tauri v2 and TypeScript. Both share verified golden fixtures (`Tests/Fixtures/`) for protocol and intent matching, while respecting system platform differences.
+The macOS version is built natively in Swift 6, while the Windows 11 and Linux clients use Tauri v2 and TypeScript. Both desktop clients share verified golden fixtures (`Tests/Fixtures/`) for protocol and intent matching, while respecting system platform differences.
 
-| Feature Area | macOS Native (14+) | Windows 11 Tray | Details |
+| Feature Area | macOS Native (14+) | Tauri Desktop (Windows/Linux) | Details |
 | :--- | :---: | :---: | :--- |
 | **Mi Home Direct QR Connect** | ✅ Supported | ✅ Supported | Scan with Mi Home app; supports CN, SG, DE, US, and RU regional servers |
 | **Home Assistant Integration** | ✅ Supported | ✅ Supported | Native WebSocket connection with `xiaomi_home` entity synthesis and physical-device grouping |
 | **Keyboard Search & Control** | ✅ Supported | — Not yet | On macOS, search by device name or pinyin initials and use arrow keys to control devices |
-| **Global Activation Hotkey** | ✅ `⌥M` (Customizable) | ✅ `Alt+M` (Customizable) | Windows 1.1.4 adds custom key recording with collision detection |
+| **Global Activation Hotkey** | ✅ `⌥M` (Customizable) | Windows ✅ `Alt+M`; Linux — tray menu | Wayland does not require a global hotkey; the Linux setting is hidden |
 | **Voice Interaction** | ✅ Menu bar hold / Hotkey hold / Hands-free | ⚠️ Hands-free only | macOS supports native Speech frameworks; Windows uses WebView speech recognition |
 | **Local Command Parsing** | ✅ Supported | ✅ Supported | Power, brightness, temp, fan speeds, and timers are parsed locally |
 | **Optional AI Assistant** | ✅ Supported | ✅ Supported | Connect Jev, DeepSeek, Ollama, etc. Actions with <80% confidence require confirmation |
@@ -119,10 +120,10 @@ The macOS version is built natively in Swift 6, while the Windows 11 client is a
 | **Sensor Trend Line Charts** | ✅ 24h / 7d trends | ⚠️ Real-time value only | macOS charts temperature or humidity over selectable periods; Windows shows current readings |
 | **Smart Plug Energy Logs** | ✅ Supported | — No history yet | macOS counts changes in cumulative hardware readings; missing data is not estimated |
 | **Mi Air Purifiers** | ✅ Supported | ✅ Supported | Both platforms synthesize `air-purifier` specs: PM2.5, air quality, temp/humidity, filter life, and a 1–100% fan slider driving the favorite level |
-| **Camera Live View** | ✅ Supported | ✅ Supported | Click a card for a pinned live window: macOS uses HLS / HA snapshots; Windows ships a private P2P bridge (substream MJPEG) |
+| **Camera Live View** | ✅ Supported | Windows ✅; Linux — | Click a card for a pinned live window: macOS uses HLS / HA snapshots; Windows ships a private P2P bridge (substream MJPEG) |
 | **Layout Editing Resize** | ✅ Supported | ✅ Supported | Edit mode shows an iOS Control Center-style corner arc handle on each card's bottom-right: drag out/in to step half ↔ full ↔ panel, or tap it to cycle sizes |
 | **Visual Look** | ✅ One system look + 4 heights | ✅ Control Center design | macOS keeps system materials only: a device that is on takes the loudest surface its appearance allows — a bright platter in light mode, a lifted well one step above the off glass in dark mode — everything else stays quiet glass. |
-| **Code Signing & Integrity** | ⚠️ Self-signed + Ed25519 updates | ⚠️ Unsigned package | macOS requires manual Gatekeeper approval; Windows shows SmartScreen prompt |
+| **Code Signing & Integrity** | ⚠️ Self-signed + Ed25519 updates | Windows ⚠️ unsigned; Linux ⚠️ AppImage + Ed25519 updates | macOS requires manual Gatekeeper approval; Windows shows SmartScreen prompt |
 
 ---
 
@@ -132,6 +133,7 @@ The macOS version is built natively in Swift 6, while the Windows 11 client is a
 
 - **macOS:** macOS 14 (Sonoma) or later (Universal Binary: Apple Silicon & Intel).
 - **Windows:** Windows 11 (64-bit).
+- **Linux:** x86_64 desktop Linux with Wayland, GNOME/Zorin and an AppIndicator-compatible tray extension.
 
 #### Installing on macOS
 
@@ -152,6 +154,19 @@ Download the latest Windows x64 `.exe` or `.msi` from [GitHub Releases](https://
 > **About Windows SmartScreen:**<br>
 > The Windows binary is not signed with an enterprise Authenticode certificate. If SmartScreen shows "Windows protected your PC", click **"More info" → "Run anyway"**. SHA-256 digests are published on each Release for manual verification.
 
+#### Installing on Linux Wayland
+
+When a release includes the Linux x86_64 `.AppImage`, download it from [GitHub Releases](https://github.com/jryang1997/MenuBarMijia/releases/latest), then install it into your user directory. If you have the source tree, run:
+
+```bash
+chmod +x MenuBarMijia_*.AppImage
+bash scripts/install_linux_user.sh ./MenuBarMijia_*.AppImage
+```
+
+For a release-only install, copy the downloaded file to `~/.local/share/MenuBarMijia/MenuBarMijia.AppImage`, make it executable, and add a user desktop entry under `~/.local/share/applications`.
+
+The script writes only to `~/.local/share/MenuBarMijia` and `~/.local/share/applications`. Start the app from the desktop menu or the installed AppImage; open the tray menu and choose **打开/隐藏控制中心** to control the panel. Linux does not register a global shortcut on Wayland. Credentials use the user session's Secret Service, and updates replace only a writable AppImage in the user's directory.
+
 ---
 
 ### 2. Connect Your Devices
@@ -163,7 +178,7 @@ Click the menu bar icon to reveal the panel, then open Settings `⚙️`:
 - **Option A: Mi Home Direct Cloud Connect (Recommended):**<br>
   Select "Mi Cloud Connect" in Settings. A QR code appears on screen. Scan it with the official Mi Home app on your phone to link your account. All your homes, rooms, and supported devices sync instantly.
 - **Option B: Home Assistant local connection:**<br>
-  Select "Home Assistant" and enter your instance origin, such as `http://192.168.1.100:8123`, and Long-Lived Access Token. On Windows, save settings and approve the endpoint in the native dialog. The token stays in Windows Credential Manager. A rejected or failed connection never switches to demo. Windows supports the existing light, climate, fan, plug, vacuum, camera-control, and sensor card models, plus scenes and scripts. macOS-only device types and HA camera live streams are outside this Windows backend.
+  Select "Home Assistant" and enter your instance origin, such as `http://192.168.1.100:8123`, and Long-Lived Access Token. On Windows, save settings and approve the endpoint in the native dialog; on Linux, approve it in the desktop confirmation dialog. Tokens stay in the platform credential store. A rejected or failed connection never switches to demo. Windows and Linux support the shared light, climate, fan, plug, vacuum, camera-control, and sensor card models, plus scenes and scripts. macOS-only device types and HA camera live streams remain platform-specific.
 - **Option C: Offline Demo Home:**<br>
   Explore the interface and controls without an account using simulated devices.
 
@@ -173,7 +188,7 @@ Click the menu bar icon to reveal the panel, then open Settings `⚙️`:
 
 ### Keyboard Navigation
 
-These panel shortcuts apply to macOS. On Windows, the default shortcut to open the panel is `Alt+M`.
+These panel shortcuts apply to macOS, Windows, and Linux. On Windows, the default shortcut to open the panel is `Alt+M`; on Linux Wayland, open the tray menu and choose **打开/隐藏控制中心**, then use the in-panel shortcuts.
 
 | Shortcut | Action |
 | :--- | :--- |
@@ -200,21 +215,21 @@ These phrases are parsed locally **without any AI API key** or cloud model token
 
 ## Safety, Privacy & Limitations
 
-MenuBarMijia is an independent open-source project, not an official Xiaomi app. Mi Home cloud control needs an internet connection. You can connect your own Home Assistant instance on macOS or Windows.
+MenuBarMijia is an independent open-source project, not an official Xiaomi app. Mi Home cloud control needs an internet connection. You can connect your own Home Assistant instance on macOS, Windows, or Linux.
 
-Account credentials and AI keys are stored in the macOS Keychain or Windows Credential Manager. macOS may ask for Keychain permission after an update. When migrating credentials from an older version, the plaintext copy is removed after the Keychain accepts it.
+Account credentials and AI keys are stored in the macOS Keychain, Windows Credential Manager, or Linux Secret Service. macOS may ask for Keychain permission after an update. Linux requires a running user-session Secret Service; the app never falls back to plaintext storage. When migrating credentials from an older version, the plaintext copy is removed after the platform store accepts it.
 
 Everyday commands are handled by local rules. You can also connect an AI service of your choice for more complex requests. The request includes your command, device and environment information, and any habit summary you have enabled. Manual card actions also train local time-bucket habit memories (used only for the "For You" suggestions); the habit learning toggle turns this off, learned entries can be reviewed and cleared, and undoing a banner rolls the matching records back. Speech recognition uses system services; on-device-only recognition is available for supported languages.
 
 To help prevent mistakes, low-confidence AI suggestions and actions such as turning on a heater, switching a plug, or starting a vacuum wait for your confirmation. URL controls also ask first by default, with an option to enable direct control.
 
-The macOS app is not yet notarized by Apple, so you may need to allow it in System Settings the first time. Windows may show a SmartScreen prompt. macOS updates are verified with an Ed25519 public key; the signing key stays offline. See [ADR-0007](docs/adr/0007-lan-direct-deferred.md) for more on connection options.
+The macOS app is not yet notarized by Apple, so you may need to allow it in System Settings the first time. Windows may show a SmartScreen prompt. macOS and Linux updates are verified with an Ed25519 public key; the signing key stays offline. See [ADR-0007](docs/adr/0007-lan-direct-deferred.md) for more on connection options.
 
 ---
 
 ## Development & Architecture
 
-- **Architecture:** The macOS version is written in pure Swift 6 with **no third-party Swift runtime dependencies**, adhering to strict concurrency rules. Core protocol handling and device synthesis live in `MijiaCore` with full headless test coverage. The Windows client is built with Tauri v2 (Rust + TypeScript + Vite).
+- **Architecture:** The macOS version is written in pure Swift 6 with **no third-party Swift runtime dependencies**, adhering to strict concurrency rules. Core protocol handling and device synthesis live in `MijiaCore` with full headless test coverage. The Windows and Linux clients are built with Tauri v2 (Rust + TypeScript + Vite).
 - **Cross-Platform Consistency:** Both platforms run separate test suites against shared golden test fixtures in `Tests/Fixtures/` (intents, specs, regions, AI payloads) to prevent behavioral drift (see [ADR-0006](docs/adr/0006-dual-platform-implementation.md)).
 
 ### Local Build & Verification
@@ -231,6 +246,10 @@ cd windows
 npm install
 npm test
 npm run build
+
+# Build a Linux AppImage (runs as the current user)
+cd ..
+bash scripts/build_linux_appimage.sh
 ```
 
 Please review [CODING_STANDARDS.md](CODING_STANDARDS.md) before submitting pull requests. Key domain concepts are documented in [GLOSSARY.md](GLOSSARY.md).

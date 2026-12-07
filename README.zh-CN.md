@@ -12,7 +12,7 @@
 
 <p align="center">
   <b>在电脑上，顺手控制整个家。</b><br>
-  面向 macOS 的原生菜单栏智能家居控制工具，亦提供 Windows 11 托盘版本。<br>
+  面向 macOS 的原生菜单栏智能家居控制工具，亦提供 Windows 11 与 Linux Wayland 托盘版本。<br>
   无需提前搭建 Home Assistant，手机扫码即可连接米家；支持键盘拼音盲搜、按住说话、状态联动与误触撤销。
 </p>
 
@@ -20,6 +20,7 @@
   <a href="https://github.com/jryang1997/MenuBarMijia/releases/latest"><img src="https://img.shields.io/github/v/release/jryang1997/MenuBarMijia?color=0A84FF&label=release" alt="Latest Release"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B-000000?logo=apple&logoColor=white" alt="macOS 14+">
   <img src="https://img.shields.io/badge/Windows_11-Tauri_v2-0078D4?logo=windows11&logoColor=white" alt="Windows 11">
+  <img src="https://img.shields.io/badge/Linux-Wayland-FCC624?logo=linux&logoColor=111111" alt="Linux Wayland">
   <img src="https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white" alt="Swift 6">
   <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
 </p>
@@ -99,14 +100,14 @@ brew install --cask jryang1997/tap/menubarmijia
 
 ## 功能概览与双端对照
 
-MenuBarMijia 的 macOS 版本采用 Swift 6 原生开发，Windows 11 版本基于 Tauri v2 / TypeScript 独立实现。两端均经过共享测试集（`Tests/Fixtures/`）断言基础协议的一致性，但系统级能力存在平台差异。
+MenuBarMijia 的 macOS 版本采用 Swift 6 原生开发，Windows 11 与 Linux 版本基于 Tauri v2 / TypeScript 独立实现。各端均经过共享测试集（`Tests/Fixtures/`）断言基础协议的一致性，但系统级能力存在平台差异。
 
-| 功能维度 | macOS 原生版 (14+) | Windows 11 托盘版 | 说明 |
+| 功能维度 | macOS 原生版 (14+) | Tauri 桌面版（Windows/Linux） | 说明 |
 | :--- | :---: | :---: | :--- |
 | **米家云端扫码直连** | ✅ 支持 | ✅ 支持 | 手机米家 App 扫码登录，支持中/欧/美/俄/新加坡多区域服务器 |
 | **Home Assistant 接入** | ✅ 支持 | ✅ 支持 | 双端支持局域网原生 WebSocket 直连与官方 `xiaomi_home` 物理设备聚合 |
 | **键盘搜索与设备控制** | ✅ 支持 | — 暂不支持 | macOS 支持拼音首字母（如 `sftd`）与设备名搜索，以及方向键控制 |
-| **全局快捷键呼出** | ✅ `⌥M`（支持自定义） | ✅ `Alt+M`（支持自定义） | 1.1.4 Windows 版已补齐自定义热键录制与占用冲突检测 |
+| **全局快捷键呼出** | ✅ `⌥M`（支持自定义） | Windows ✅ `Alt+M`；Linux — 托盘菜单 | Wayland 版默认不注册全局快捷键 |
 | **语音控制方式** | ✅ 菜单栏按住 / 快捷键按住 / 免提 | ⚠️ 仅免提听写 | macOS 支持系统原生听写与按住说话；Windows 使用 WebView 听写 |
 | **本地口令解析** | ✅ 支持 | ✅ 支持 | 开关、调光、调温、风速、延时等常规口令双端均在本地解析 |
 | **自选 AI 决策助手** | ✅ 支持 | ✅ 支持 | 可选接入 Jev、DeepSeek、Ollama 等；把握度低于 80% 需手动确认 |
@@ -119,10 +120,10 @@ MenuBarMijia 的 macOS 版本采用 Swift 6 原生开发，Windows 11 版本基�
 | **传感器历史折线图** | ✅ 24h / 7d 趋势 | ⚠️ 基础读数显示 | macOS 可切换温度或湿度及时间范围，Windows 显示基础读数 |
 | **插座电量统计** | ✅ 支持 | — 暂不支持历史统计 | macOS 仅统计插座上报的真实累计电量增量，无数据不凭空估算 |
 | **米家空气净化器** | ✅ 支持 | ✅ 支持 | 双端合成 `air-purifier` 规格：PM2.5 / 空气质量 / 温湿度 / 滤芯余量，风速 1–100% 联动最爱挡位 |
-| **摄像机实时画面** | ✅ 支持 | ✅ 支持 | 点击卡片放大弹出置顶实时小窗：macOS 走 HLS / HA 抓拍流，Windows 内置私有 P2P 桥（子码流 MJPEG） |
+| **摄像机实时画面** | ✅ 支持 | Windows ✅；Linux — | 点击卡片放大弹出置顶实时小窗：macOS 走 HLS / HA 抓拍流，Windows 内置私有 P2P 桥（子码流 MJPEG） |
 | **布局编辑调大小** | ✅ 支持 | ✅ 支持 | 编辑模式下卡片右下角显示 iOS 控制中心风格圆弧手柄：向外/向内拖拽逐档切换 半行 ↔ 整行 ↔ 展开面板，轻点则循环切换 |
 | **界面外观** | ✅ 一套系统外观 + 4 档高度 | ✅ 控制中心风格 | macOS 只用系统材质：开启的设备取当前外观下最亮的表面——浅色是亮色磁贴，深色是比关闭态高一级的玻璃——其余是安静玻璃。 |
-| **安装签名与更新机制** | ⚠️ 本地签名 + Ed25519 验签更新 | ⚠️ 未签名安装包 | macOS 需手动允许首次打开；Windows 首次安装有 SmartScreen 提示 |
+| **安装签名与更新机制** | ⚠️ 本地签名 + Ed25519 验签更新 | Windows ⚠️ 未签名；Linux ⚠️ AppImage + Ed25519 更新 | macOS 需手动允许首次打开；Windows 首次安装有 SmartScreen 提示 |
 
 ---
 
@@ -132,6 +133,7 @@ MenuBarMijia 的 macOS 版本采用 Swift 6 原生开发，Windows 11 版本基�
 
 - **macOS：** 支持 macOS 14 (Sonoma) 及以上系统（Universal Binary 通用二进制，原生支持 Apple Silicon 与 Intel 芯片）。
 - **Windows：** 支持 Windows 11（64 位）。
+- **Linux：** 支持 Wayland 下的 x86_64 桌面 Linux；GNOME/Zorin 需要启用 AppIndicator 兼容托盘扩展。
 
 #### macOS 安装方式
 
@@ -152,6 +154,19 @@ brew install --cask jryang1997/tap/menubarmijia
 > **SmartScreen 提示说明：**<br>
 > 当前 Windows 正式发布包暂未购买商业代码签名证书。首次安装若弹出“Windows 已保护你的电脑”，请点击 **「更多信息」→「仍要运行」**。安装包 SHA-256 哈希值已在 Releases 页面公开，可自行校验完整性。
 
+#### Linux Wayland 安装方式
+
+当 Release 页面包含 Linux x86_64 `.AppImage` 时，从 [GitHub Releases](https://github.com/jryang1997/MenuBarMijia/releases/latest) 下载。若你有项目源码，可在项目目录执行：
+
+```bash
+chmod +x MenuBarMijia_*.AppImage
+bash scripts/install_linux_user.sh ./MenuBarMijia_*.AppImage
+```
+
+只有发布文件时，把下载的文件复制到 `~/.local/share/MenuBarMijia/MenuBarMijia.AppImage` 并设为可执行，再在 `~/.local/share/applications` 创建用户级桌面入口即可。
+
+脚本只写入 `~/.local/share/MenuBarMijia` 和 `~/.local/share/applications`，不需要 sudo。应用启动后打开托盘菜单，选择「打开/隐藏控制中心」控制面板；Wayland 版不注册全局快捷键。账号凭据使用当前用户会话的 Secret Service，更新只替换用户目录中可写的 AppImage。
+
 ---
 
 ### 2. 连接你的智能设备
@@ -163,7 +178,7 @@ brew install --cask jryang1997/tap/menubarmijia
 - **方式一：米家云端扫码直连（推荐）：**<br>
   在设置中选择「米家云端直连」，屏幕上将显示登录二维码。使用手机「米家」App 扫码并确认登录，全屋家庭、房间与设备将自动同步到面板中。
 - **方式二：接入已有 Home Assistant：**<br>
-  选择「Home Assistant」，填写实例根地址（如 `http://192.168.1.100:8123`）与长期访问令牌。Windows 保存设置后需在原生对话框允许该来源，令牌保存在 Windows 凭据管理器。拒绝授权或连接失败不会切换到演示模式。Windows 支持现有灯、温控、风扇、插座、扫地机、摄像机控制和传感器卡片，以及场景和脚本。macOS 独有设备类型与 HA 摄像机实时流不在本次 Windows 后端范围内。
+  选择「Home Assistant」，填写实例根地址（如 `http://192.168.1.100:8123`）与长期访问令牌。Windows 保存设置后需在原生对话框允许该来源，Linux 会显示桌面确认对话框；令牌保存在平台凭据存储中。拒绝授权或连接失败不会切换到演示模式。Windows 与 Linux 支持现有灯、温控、风扇、插座、扫地机、摄像机控制和传感器卡片，以及场景和脚本。macOS 独有设备类型与 HA 摄像机实时流仍按平台区分。
 - **方式三：离线演示模式（Demo Home）：**<br>
   无需账号即可使用虚拟设备体验界面和控制操作。
 
@@ -173,7 +188,7 @@ brew install --cask jryang1997/tap/menubarmijia
 
 ### 键盘快捷操作
 
-以下面板内操作适用于 macOS，Windows 的默认呼出快捷键为 `Alt+M`。
+以下面板内操作适用于 macOS、Windows 与 Linux；Windows 的默认呼出快捷键为 `Alt+M`，Linux Wayland 请打开托盘菜单选择「打开/隐藏控制中心」，再使用面板内快捷键。
 
 | 按键 | 功能 |
 | :--- | :--- |
@@ -200,9 +215,9 @@ brew install --cask jryang1997/tap/menubarmijia
 
 ## 安全、隐私与限制
 
-MenuBarMijia 是独立开源项目，并非小米官方客户端。米家云直连需要联网；已有 Home Assistant 时，可在 macOS 或 Windows 上连接自己的实例。
+MenuBarMijia 是独立开源项目，并非小米官方客户端。米家云直连需要联网；已有 Home Assistant 时，可在 macOS、Windows 或 Linux 上连接自己的实例。
 
-账号凭据和 AI 密钥保存在 macOS 钥匙串或 Windows 凭据管理器中。macOS 更新后系统可能询问一次钥匙串授权；旧版凭据迁移成功后，原有明文副本才会删除。
+账号凭据和 AI 密钥保存在 macOS 钥匙串、Windows 凭据管理器或 Linux Secret Service 中。Linux 需要当前用户会话提供凭据服务，应用不会回退到明文存储。macOS 更新后系统可能询问一次钥匙串授权；旧版凭据迁移成功后，原有明文副本才会删除。
 
 常用指令由本地规则处理。你也可以接入自己选择的 AI 服务，处理更复杂的说法；发送给服务的内容包括指令、设备及环境信息，以及你启用的习惯摘要。手动点卡片操作也会在本机学习时段习惯（只用于「猜你想控」推荐）；学习开关可随时关闭，已学内容可在设置中查看并一键清空，点击撤销横幅会同步回滚对应习惯记录。语音识别使用系统服务，支持的语言可开启「语音只在本机识别」。
 
@@ -214,7 +229,7 @@ macOS 安装包尚未经过 Apple 公证，首次打开时可能需要在系统�
 
 ## 参与开发与技术架构
 
-- **架构理念：** macOS 端为纯 Swift 6 开发，**运行时代码无第三方 Swift 依赖**，开启严格并发检查；核心协议解析与状态合成抽象为独立模块 `MijiaCore`（可脱离 UI 单独运行全量单元测试）。Windows 端基于 Tauri v2 (Rust + TypeScript + Vite) 构建独立托盘程序。
+- **架构理念：** macOS 端为纯 Swift 6 开发，**运行时代码无第三方 Swift 依赖**，开启严格并发检查；核心协议解析与状态合成抽象为独立模块 `MijiaCore`（可脱离 UI 单独运行全量单元测试）。Windows 与 Linux 端基于 Tauri v2 (Rust + TypeScript + Vite) 构建独立托盘程序。
 - **跨平台一致性保证：** 双端使用 `Tests/Fixtures/` 目录下的共享 Golden 语料（意图、规格书、区域、服务商测试数据）进行各自断言，确保解析规则不分叉（详见 [ADR-0006](docs/adr/0006-dual-platform-implementation.md)）。
 
 ### 本地构建与验证
@@ -226,11 +241,15 @@ bash scripts/check.sh
 # 编译、打包并启动 macOS 本地构建
 bash scripts/build_app.sh
 
-# Windows 托盘版本地构建与测试
+# Windows / Linux Tauri 托盘版本地构建与测试
 cd windows
 npm install
 npm test
 npm run build
+
+# 构建 Linux 用户级 AppImage
+cd ..
+bash scripts/build_linux_appimage.sh
 ```
 
 在提交 Pull Request 前，请先阅读 [CODING_STANDARDS.md](CODING_STANDARDS.md) 了解代码规范；项目领域概念见 [GLOSSARY.md](GLOSSARY.md)。

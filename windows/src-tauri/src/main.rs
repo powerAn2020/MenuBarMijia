@@ -2,6 +2,13 @@
 
 mod home_assistant;
 use home_assistant::{ha_execute, ha_snapshot};
+mod voice_linux;
+use voice_linux::{
+    voice_delete_model, voice_download_model, voice_get_status, voice_select_model,
+    voice_set_custom_model_dir, voice_start_recording, voice_stop_recording,
+};
+mod webview_lifecycle;
+use webview_lifecycle::{ensure_or_toggle_main_window, set_keep_webview_alive};
 
 #[cfg(test)]
 static ORIGIN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -12,18 +19,22 @@ use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(not(target_os = "linux"))]
 use tauri::{
     menu::{Menu, MenuBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent,
 };
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
-
-static LAST_FOCUS_LOSS_MS: AtomicU64 = AtomicU64::new(0);
-static PIN_POPOVER: AtomicBool = AtomicBool::new(false);
+use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+use tauri_plugin_global_shortcut::{Code, Shortcut};
+#[cfg(not(target_os = "linux"))]
+use tauri_plugin_global_shortcut::GlobalShortcutExt;
+#[cfg(any(not(target_os = "linux"), test))]
+use tauri_plugin_global_shortcut::Modifiers;
+#[cfg(not(target_os = "linux"))]
+use tauri_plugin_global_shortcut::ShortcutState;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -33,6 +44,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 struct TrayAndHotkeyState {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     active_shortcut: Option<Shortcut>,
     shortcut_label: Option<String>,
     update_version: Option<String>,
@@ -41,10 +53,29 @@ struct TrayAndHotkeyState {
 static TRAY_AND_HOTKEY_STATE: LazyLock<RwLock<TrayAndHotkeyState>> = LazyLock::new(|| {
     RwLock::new(TrayAndHotkeyState {
         active_shortcut: None,
-        shortcut_label: Some("Alt+M".to_string()),
+        shortcut_label: if cfg!(target_os = "linux") {
+            None
+        } else {
+            Some("Alt+M".to_string())
+        },
         update_version: None,
     })
 });
+
+#[derive(Debug, Clone, Serialize)]
+struct PlatformCapabilities {
+    platform: &'static str,
+    global_hotkey: bool,
+    local_voice: bool,
+}
+
+fn platform_capabilities() -> PlatformCapabilities {
+    PlatformCapabilities {
+        platform: if cfg!(target_os = "linux") { "linux" } else if cfg!(windows) { "windows" } else { "unknown" },
+        global_hotkey: !cfg!(target_os = "linux"),
+        local_voice: voice_linux::is_local_voice_supported(),
+    }
+}
 
 fn is_standalone_function_key(code: Code) -> bool {
     matches!(
@@ -100,7 +131,7 @@ const BUILT_IN_HOST_SUFFIXES: &[&str] = &[
     "api.github.com",
 ];
 
-/// Windows release page opened from the tray/update row (#39).
+/// Release page opened from the tray/update row (#39).
 const RELEASE_PAGE_URL: &str = "https://github.com/jryang1997/MenuBarMijia/releases/latest";
 
 fn normalize_host(raw: &str) -> String {
@@ -194,16 +225,23 @@ fn allowed_credential_name(name: &str) -> Result<&str, String> {
 fn credential_entry(name: &str) -> Result<keyring::Entry, String> {
     let name = allowed_credential_name(name)?;
     keyring::Entry::new(CREDENTIAL_SERVICE, name)
-        .map_err(|error| format!("无法打开 Windows 凭据管理器：{error}"))
+        .map_err(|error| {
+            if cfg!(target_os = "linux") {
+                format!("无法打开 Linux Secret Service：{error}")
+            } else {
+                format!("无法打开 Windows 凭据管理器：{error}")
+            }
+        })
 }
 
-fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn tray_labels_for_shortcut(shortcut_label: Option<&str>) -> (String, String) {
     match shortcut_label.map(str::trim).filter(|s| !s.is_empty()) {
         Some(label) => (
@@ -217,8 +255,115 @@ fn tray_labels_for_shortcut(shortcut_label: Option<&str>) -> (String, String) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn rgba_to_argb32(rgba: &[u8]) -> Vec<u8> {
+    let mut argb = Vec::with_capacity(rgba.len());
+    for px in rgba.chunks_exact(4) {
+        argb.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
+    }
+    argb
+}
+
+fn open_update_panel_or_page(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        webview_lifecycle::set_pin_popover_state(true);
+        position_popover(&window, None);
+        let _ = window.show();
+        let _ = window.set_focus();
+        webview_lifecycle::mark_shown();
+        let _ = window.eval(
+            "window.dispatchEvent(new CustomEvent('menumijia:open-update'))",
+        );
+    } else if let Ok(url) = validated_release_url(RELEASE_PAGE_URL) {
+        open_url_in_browser(&url);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxTray {
+    app: AppHandle,
+    icon_pixmap: Vec<ksni::Icon>,
+    update_version: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_TRAY_HANDLE: LazyLock<RwLock<Option<ksni::blocking::Handle<LinuxTray>>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+#[cfg(target_os = "linux")]
+fn run_on_ui_thread(app: &AppHandle, f: impl FnOnce(&AppHandle) + Send + 'static) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || f(&handle));
+}
+
+#[cfg(target_os = "linux")]
+impl ksni::Tray for LinuxTray {
+    const MENU_ON_ACTIVATE: bool = false;
+
+    fn id(&self) -> String {
+        "MenuBarMijia".to_string()
+    }
+
+    fn title(&self) -> String {
+        "MenuBarMijia".to_string()
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        self.icon_pixmap.clone()
+    }
+
+    fn tool_tip(&self) -> ksni::ToolTip {
+        ksni::ToolTip {
+            title: "MenuBarMijia · 菜单栏米家".to_string(),
+            description: String::new(),
+            icon_name: String::new(),
+            icon_pixmap: Vec::new(),
+        }
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        run_on_ui_thread(&self.app, |app| {
+            ensure_or_toggle_main_window(app, None, false);
+        });
+    }
+
+    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        let mut items = vec![ksni::MenuItem::Standard(ksni::menu::StandardItem {
+            label: "打开/隐藏控制中心".to_string(),
+            activate: Box::new(|tray: &mut Self| {
+                run_on_ui_thread(&tray.app, |app| {
+                    ensure_or_toggle_main_window(app, None, false);
+                });
+            }),
+            ..Default::default()
+        })];
+        if let Some(version) = &self.update_version {
+            items.push(ksni::MenuItem::Standard(ksni::menu::StandardItem {
+                label: format!("有新版本 v{version}，点击查看"),
+                activate: Box::new(|tray: &mut Self| {
+                    run_on_ui_thread(&tray.app, |app| {
+                        open_update_panel_or_page(app);
+                    });
+                }),
+                ..Default::default()
+            }));
+        }
+        items.push(ksni::MenuItem::Standard(ksni::menu::StandardItem {
+            label: "退出 MenuBarMijia".to_string(),
+            activate: Box::new(|tray: &mut Self| {
+                run_on_ui_thread(&tray.app, |app| {
+                    app.exit(0);
+                });
+            }),
+            ..Default::default()
+        }));
+        items
+    }
+}
+
 /// Rebuilds the tray menu, adding the "有新版本" entry only when a release is known (#39)
 /// and showing the active global shortcut when enabled (#43).
+#[cfg(not(target_os = "linux"))]
 fn build_tray_menu(
     app: &AppHandle,
     shortcut_label: Option<&str>,
@@ -232,6 +377,7 @@ fn build_tray_menu(
     builder.text("quit", "退出 MenuBarMijia").build()
 }
 
+#[cfg(not(target_os = "linux"))]
 fn refresh_tray_chrome(app: &AppHandle, shortcut_label: Option<&str>, update_version: Option<&str>) {
     let Some(tray) = app.tray_by_id("main-tray") else {
         return;
@@ -300,7 +446,21 @@ fn open_url_in_browser(url: &str) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn open_url_in_browser(url: &str) {
+    let _ = std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn();
+}
+
+#[cfg(target_os = "macos")]
+fn open_url_in_browser(url: &str) {
+    let _ = std::process::Command::new("open")
+        .arg(url)
+        .spawn();
+}
+
+#[cfg(all(not(windows), not(target_os = "linux"), not(target_os = "macos")))]
 fn open_url_in_browser(_url: &str) {}
 
 #[tauri::command]
@@ -317,6 +477,7 @@ const STAGED_INSTALLER_PREFIX: &str = "MenuBarMijia-update-";
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct InstallerAssetPayload {
+    #[allow(dead_code)]
     name: String,
     download_url: String,
     #[allow(dead_code)]
@@ -380,6 +541,7 @@ fn parse_sha256_hex(raw: &str) -> Option<String> {
     }
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn sanitize_installer_filename(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -392,8 +554,17 @@ fn sanitize_installer_filename(raw: &str) -> Result<String, String> {
         return Err("更新安装包文件名无效".to_string());
     }
     let lower = trimmed.to_ascii_lowercase();
-    if !lower.ends_with(".exe") && !lower.ends_with(".msi") {
-        return Err("仅支持 .exe 或 .msi 安装包".to_string());
+    let supported = if cfg!(target_os = "linux") {
+        lower.ends_with(".appimage")
+    } else {
+        lower.ends_with(".exe") || lower.ends_with(".msi")
+    };
+    if !supported {
+        return Err(if cfg!(target_os = "linux") {
+            "仅支持 .AppImage 安装包".to_string()
+        } else {
+            "仅支持 .exe 或 .msi 安装包".to_string()
+        });
     }
     Ok(trimmed.to_string())
 }
@@ -495,8 +666,25 @@ fn sweep_stale_update_installers() {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+    #[cfg(target_os = "linux")]
+    if let Some(current) = std::env::var_os("APPIMAGE").map(std::path::PathBuf::from) {
+        if let Some(parent) = current.parent() {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name
+                        .to_str()
+                        .is_some_and(|s| s.starts_with(".MenuBarMijia-update-") && s.ends_with(".AppImage"))
+                    {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
 }
 
+#[cfg(any(windows, test))]
 fn elevated_launch_powershell_command(is_msi: bool) -> &'static str {
     if is_msi {
         "Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $env:MIJIA_INSTALLER_PATH) -Verb RunAs -ErrorAction Stop"
@@ -505,6 +693,7 @@ fn elevated_launch_powershell_command(is_msi: bool) -> &'static str {
     }
 }
 
+#[cfg(windows)]
 fn launch_installer(installer_path: &std::path::Path) -> Result<(), String> {
     let is_msi = installer_path
         .extension()
@@ -554,14 +743,57 @@ fn launch_installer(installer_path: &std::path::Path) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn replace_running_appimage(bytes: &[u8]) -> Result<(), String> {
+    let current = std::env::var_os("APPIMAGE")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "当前不是从 AppImage 启动，无法自动替换；请手动下载新版本".to_string())?;
+    if !current.exists() {
+        return Err("当前 AppImage 路径不存在；请手动下载新版本".to_string());
+    }
+    let metadata = std::fs::metadata(&current)
+        .map_err(|error| format!("无法检查当前 AppImage 权限：{error}"))?;
+    if metadata.permissions().readonly() {
+        return Err("当前 AppImage 所在目录不可写，请把它移动到用户目录后再更新".to_string());
+    }
+    let parent = current
+        .parent()
+        .ok_or_else(|| "当前 AppImage 没有可写目录；请手动下载新版本".to_string())?;
+    let temp = parent.join(format!(".MenuBarMijia-update-{}.AppImage", std::process::id()));
+    std::fs::write(&temp, bytes).map_err(|error| format!("写入新 AppImage 失败：{error}"))?;
+    let mut permissions = metadata.permissions();
+    use std::os::unix::fs::PermissionsExt;
+    permissions.set_mode(0o755);
+    if let Err(error) = std::fs::set_permissions(&temp, permissions) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("设置新 AppImage 可执行权限失败：{error}"));
+    }
+    if let Err(error) = std::fs::rename(&temp, &current) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("替换当前 AppImage 失败：{error}"));
+    }
+    std::process::Command::new(&current)
+        .spawn()
+        .map_err(|error| format!("启动更新后的 AppImage 失败：{error}"))?;
+    Ok(())
+}
+
 #[tauri::command]
 async fn install_update(app: AppHandle, asset: InstallerAssetPayload) -> Result<(), String> {
     let asset_url = validated_release_asset_url(&asset.download_url)?;
     let lower_path = asset_url.path().to_ascii_lowercase();
-    if !lower_path.ends_with(".exe") && !lower_path.ends_with(".msi") {
+    let expected_extension = if cfg!(target_os = "linux") {
+        ".appimage"
+    } else {
+        ""
+    };
+    if cfg!(target_os = "linux") {
+        if !lower_path.ends_with(expected_extension) {
+            return Err("Linux 更新包必须指向 .AppImage 文件".to_string());
+        }
+    } else if !lower_path.ends_with(".exe") && !lower_path.ends_with(".msi") {
         return Err("更新包地址必须指向 .exe 或 .msi 安装程序".to_string());
     }
-    let safe_name = sanitize_installer_filename(&asset.name)?;
     let sig_url = validated_release_asset_url(&asset.signature_url)?;
     if !sig_url.path().to_ascii_lowercase().ends_with(".ed25519.sig") {
         return Err("更新签名文件地址必须以 .ed25519.sig 结尾".to_string());
@@ -579,7 +811,7 @@ async fn install_update(app: AppHandle, asset: InstallerAssetPayload) -> Result<
             }
         }))
         .timeout(Duration::from_secs(120))
-        .user_agent("MenuBarMijia-Windows")
+        .user_agent("MenuBarMijia-Desktop")
         .build()
         .map_err(|err| format!("无法初始化下载客户端：{err}"))?;
 
@@ -659,24 +891,43 @@ async fn install_update(app: AppHandle, asset: InstallerAssetPayload) -> Result<
     verify_ed25519_signature(&sig_text, UPDATE_SIGNING_PUBLIC_KEY_BASE64, &bytes)?;
 
     sweep_stale_update_installers();
+    #[cfg(target_os = "linux")]
+    {
+        replace_running_appimage(&bytes)?;
+        let app_for_exit = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            app_for_exit.exit(0);
+        });
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    let safe_name = sanitize_installer_filename(&asset.name)?;
+    #[cfg(not(target_os = "linux"))]
     let installer_path = std::env::temp_dir().join(format!(
         "{STAGED_INSTALLER_PREFIX}{}-{safe_name}",
         std::process::id()
     ));
+    #[cfg(not(target_os = "linux"))]
     std::fs::write(&installer_path, &bytes)
         .map_err(|err| format!("写入临时安装程序失败：{err}"))?;
 
+    #[cfg(not(target_os = "linux"))]
     if let Err(err) = launch_installer(&installer_path) {
         let _ = std::fs::remove_file(&installer_path);
         return Err(err);
     }
 
-    let app_for_exit = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(150));
-        app_for_exit.exit(0);
-    });
-    Ok(())
+    #[cfg(not(target_os = "linux"))]
+    {
+        let app_for_exit = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            app_for_exit.exit(0);
+        });
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -688,12 +939,29 @@ fn set_update_available(app: AppHandle, version: Option<String>) -> Result<(), S
         guard.update_version = version.clone();
         guard.shortcut_label.clone()
     };
-    let tray = app
-        .tray_by_id("main-tray")
-        .ok_or_else(|| "托盘尚未就绪".to_string())?;
-    let menu = build_tray_menu(&app, shortcut_label.as_deref(), version.as_deref())
-        .map_err(|error| error.to_string())?;
-    tray.set_menu(Some(menu)).map_err(|error| error.to_string())
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (app, shortcut_label);
+        let guard = LINUX_TRAY_HANDLE
+            .read()
+            .map_err(|_| "托盘尚未就绪".to_string())?;
+        let handle = guard.as_ref().ok_or_else(|| "托盘尚未就绪".to_string())?;
+        handle
+            .update(|tray| {
+                tray.update_version = version.clone();
+            })
+            .ok_or_else(|| "托盘服务已关闭".to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let tray = app
+            .tray_by_id("main-tray")
+            .ok_or_else(|| "托盘尚未就绪".to_string())?;
+        let menu = build_tray_menu(&app, shortcut_label.as_deref(), version.as_deref())
+            .map_err(|error| error.to_string())?;
+        tray.set_menu(Some(menu)).map_err(|error| error.to_string())
+    }
 }
 
 /// Applies the user's global shortcut preference (#43), adhering to Coding Standard #3:
@@ -701,53 +969,66 @@ fn set_update_available(app: AppHandle, version: Option<String>) -> Result<(), S
 /// any previous hotkey before registering the new one and surfaces conflicts as `Err`.
 #[tauri::command]
 fn set_global_shortcut(app: AppHandle, enabled: bool, shortcut: String) -> Result<(), String> {
-    let (old_shortcut, update_version) = {
-        let guard = TRAY_AND_HOTKEY_STATE
-            .read()
-            .map_err(|_| "快捷键状态不可用".to_string())?;
-        (guard.active_shortcut, guard.update_version.clone())
-    };
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (app, enabled, shortcut);
+        Err("Wayland 下不启用全局快捷键，请使用托盘点击或面板内快捷键".to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (old_shortcut, update_version) = {
+            let guard = TRAY_AND_HOTKEY_STATE
+                .read()
+                .map_err(|_| "快捷键状态不可用".to_string())?;
+            (guard.active_shortcut, guard.update_version.clone())
+        };
 
-    if !enabled {
+        if !enabled {
+            if let Some(old) = old_shortcut {
+                let _ = app.global_shortcut().unregister(old);
+            }
+            if let Ok(mut guard) = TRAY_AND_HOTKEY_STATE.write() {
+                guard.active_shortcut = None;
+                guard.shortcut_label = None;
+            }
+            refresh_tray_chrome(&app, None, update_version.as_deref());
+            return Ok(());
+        }
+
+        let (parsed, label) = parse_global_shortcut(&shortcut)?;
+        if old_shortcut == Some(parsed) && app.global_shortcut().is_registered(parsed) {
+            if let Ok(mut guard) = TRAY_AND_HOTKEY_STATE.write() {
+                guard.shortcut_label = Some(label.clone());
+            }
+            refresh_tray_chrome(&app, Some(&label), update_version.as_deref());
+            return Ok(());
+        }
+
         if let Some(old) = old_shortcut {
             let _ = app.global_shortcut().unregister(old);
         }
-        if let Ok(mut guard) = TRAY_AND_HOTKEY_STATE.write() {
-            guard.active_shortcut = None;
-            guard.shortcut_label = None;
-        }
-        refresh_tray_chrome(&app, None, update_version.as_deref());
-        return Ok(());
-    }
 
-    let (parsed, label) = parse_global_shortcut(&shortcut)?;
-    if old_shortcut == Some(parsed) && app.global_shortcut().is_registered(parsed) {
+        if let Err(err) = app.global_shortcut().register(parsed) {
+            if let Ok(mut guard) = TRAY_AND_HOTKEY_STATE.write() {
+                guard.active_shortcut = None;
+                guard.shortcut_label = None;
+            }
+            refresh_tray_chrome(&app, None, update_version.as_deref());
+            return Err(format!("这个组合已被其他应用占用或无法注册（{err}），换一个再试。"));
+        }
+
         if let Ok(mut guard) = TRAY_AND_HOTKEY_STATE.write() {
+            guard.active_shortcut = Some(parsed);
             guard.shortcut_label = Some(label.clone());
         }
         refresh_tray_chrome(&app, Some(&label), update_version.as_deref());
-        return Ok(());
+        Ok(())
     }
+}
 
-    if let Some(old) = old_shortcut {
-        let _ = app.global_shortcut().unregister(old);
-    }
-
-    if let Err(err) = app.global_shortcut().register(parsed) {
-        if let Ok(mut guard) = TRAY_AND_HOTKEY_STATE.write() {
-            guard.active_shortcut = None;
-            guard.shortcut_label = None;
-        }
-        refresh_tray_chrome(&app, None, update_version.as_deref());
-        return Err(format!("这个组合已被其他应用占用或无法注册（{err}），换一个再试。"));
-    }
-
-    if let Ok(mut guard) = TRAY_AND_HOTKEY_STATE.write() {
-        guard.active_shortcut = Some(parsed);
-        guard.shortcut_label = Some(label.clone());
-    }
-    refresh_tray_chrome(&app, Some(&label), update_version.as_deref());
-    Ok(())
+#[tauri::command]
+fn get_platform_capabilities() -> PlatformCapabilities {
+    platform_capabilities()
 }
 
 #[derive(Serialize)]
@@ -919,8 +1200,15 @@ fn authorization_store_path() -> Option<std::path::PathBuf> {
 
 #[cfg(not(test))]
 fn authorization_store_path() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("APPDATA")?;
-    Some(std::path::PathBuf::from(base).join("MenuBarMijia").join("authorized-http-origins.json"))
+    if cfg!(target_os = "linux") {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")))?;
+        Some(base.join("MenuBarMijia").join("authorized-http-origins.json"))
+    } else {
+        let base = std::env::var_os("APPDATA")?;
+        Some(std::path::PathBuf::from(base).join("MenuBarMijia").join("authorized-http-origins.json"))
+    }
 }
 
 fn store_authorized(origins: &HashSet<String>) -> Result<(), String> {
@@ -998,7 +1286,27 @@ fn user_confirms_origin(origin: &str) -> bool {
     }
 }
 
-#[cfg(all(not(windows), not(test)))]
+#[cfg(all(target_os = "linux", not(test)))]
+fn user_confirms_origin(origin: &str) -> bool {
+    let text = format!(
+        "允许 MenuBarMijia 连接这个地址吗？\n\n{origin}\n\n只有你在设置中填写的 Home Assistant 或 AI 服务地址才应该出现在这里。"
+    );
+    match std::process::Command::new("zenity")
+        .args(["--question", "--title", "MenuBarMijia", "--text", &text])
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::process::Command::new("kdialog")
+                .args(["--title", "MenuBarMijia", "--yesno", &text])
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux"), not(test)))]
 fn user_confirms_origin(_origin: &str) -> bool {
     false
 }
@@ -1014,7 +1322,11 @@ fn secure_store_get(name: String) -> Result<Option<String>, String> {
     match entry.get_password() {
         Ok(value) => Ok(Some(value)),
         Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(format!("读取 Windows 凭据失败：{error}")),
+        Err(error) => Err(if cfg!(target_os = "linux") {
+            format!("读取 Linux Secret Service 凭据失败：{error}")
+        } else {
+            format!("读取 Windows 凭据失败：{error}")
+        }),
     }
 }
 
@@ -1026,7 +1338,13 @@ fn secure_store_set(name: String, value: String) -> Result<(), String> {
     let entry = credential_entry(&name)?;
     entry
         .set_password(&value)
-        .map_err(|error| format!("写入 Windows 凭据失败：{error}"))
+        .map_err(|error| {
+            if cfg!(target_os = "linux") {
+                format!("写入 Linux Secret Service 凭据失败：{error}")
+            } else {
+                format!("写入 Windows 凭据失败：{error}")
+            }
+        })
 }
 
 #[tauri::command]
@@ -1034,7 +1352,11 @@ fn secure_store_delete(name: String) -> Result<(), String> {
     let entry = credential_entry(&name)?;
     match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(format!("删除 Windows 凭据失败：{error}")),
+        Err(error) => Err(if cfg!(target_os = "linux") {
+            format!("删除 Linux Secret Service 凭据失败：{error}")
+        } else {
+            format!("删除 Windows 凭据失败：{error}")
+        }),
     }
 }
 
@@ -1042,6 +1364,7 @@ fn secure_store_delete(name: String) -> Result<(), String> {
 fn hide_panel(app: AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
+        webview_lifecycle::mark_hidden();
     }
 }
 
@@ -1052,7 +1375,7 @@ fn quit_app(app: AppHandle) {
 
 #[tauri::command]
 fn set_pin_popover(pin: bool) {
-    PIN_POPOVER.store(pin, Ordering::SeqCst);
+    webview_lifecycle::set_pin_popover_state(pin);
 }
 
 static GROK_SIDE_LEFT: AtomicBool = AtomicBool::new(false);
@@ -1289,6 +1612,7 @@ fn urlencoding_simple(s: &str) -> String {
     out
 }
 
+#[cfg(target_os = "windows")]
 async fn ensure_go2rtc_running() -> Result<(), String> {
     let local_app_data = std::env::var("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -1349,6 +1673,16 @@ async fn ensure_go2rtc_running() -> Result<(), String> {
         }
     }
     Err("本地流媒体服务 (127.0.0.1:1984) 启动超时".to_string())
+}
+
+#[cfg(target_os = "linux")]
+async fn ensure_go2rtc_running() -> Result<(), String> {
+    Err("当前 Linux 版本暂不包含 Windows 摄像机流媒体桥接组件".to_string())
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
+async fn ensure_go2rtc_running() -> Result<(), String> {
+    Err("当前桌面版本暂不包含 Windows 摄像机流媒体桥接组件".to_string())
 }
 
 fn spawn_cs2_udp_relay(
@@ -1415,7 +1749,11 @@ fn spawn_cs2_udp_relay(
     Ok((relay_port, stop))
 }
 
-fn position_popover(window: &WebviewWindow, anchor: Option<PhysicalPosition<f64>>) {
+pub(crate) fn position_popover(window: &WebviewWindow, anchor: Option<PhysicalPosition<f64>>) {
+    if cfg!(target_os = "linux") {
+        let _ = window.center();
+        return;
+    }
     let win_size = window.outer_size().unwrap_or(PhysicalSize::new(480, 520));
     let win_w = win_size.width as i32;
     let win_h = win_size.height as i32;
@@ -1463,34 +1801,26 @@ fn position_popover(window: &WebviewWindow, anchor: Option<PhysicalPosition<f64>
     }
 }
 
-fn toggle_main_window(app: &AppHandle, anchor: Option<PhysicalPosition<f64>>, from_tray_click: bool) {
-    if let Some(window) = app.get_webview_window("main") {
-        let is_visible = window.is_visible().unwrap_or(false);
-        if is_visible {
-            let _ = window.hide();
-        } else {
-            if from_tray_click {
-                let elapsed = now_epoch_ms().saturating_sub(LAST_FOCUS_LOSS_MS.load(Ordering::SeqCst));
-                if elapsed < 280 {
-                    return;
-                }
-            }
-            position_popover(&window, anchor);
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
-    }
-}
-
 fn main() {
+    if voice_linux::run_voice_worker_if_requested() {
+        return;
+    }
+
+    #[cfg(not(target_os = "linux"))]
     let default_shortcut = Shortcut::new(Some(Modifiers::ALT), Code::KeyM);
+    #[cfg(not(target_os = "linux"))]
     if let Ok(mut guard) = TRAY_AND_HOTKEY_STATE.write() {
         guard.active_shortcut = Some(default_shortcut);
         guard.shortcut_label = Some("Alt+M".to_string());
     }
 
-    tauri::Builder::default()
-        .plugin(
+    #[cfg(target_os = "linux")]
+    let builder = tauri::Builder::default();
+    #[cfg(not(target_os = "linux"))]
+    let mut builder = tauri::Builder::default();
+    #[cfg(not(target_os = "linux"))]
+    {
+        builder = builder.plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, shortcut, event| {
                     if event.state() != ShortcutState::Pressed {
@@ -1502,11 +1832,14 @@ fn main() {
                         .and_then(|guard| guard.active_shortcut)
                         .is_some_and(|active| &active == shortcut);
                     if matches {
-                        toggle_main_window(app, None, false);
+                        ensure_or_toggle_main_window(app, None, false);
                     }
                 })
                 .build(),
-        )
+        );
+    }
+
+    builder
         .invoke_handler(tauri::generate_handler![
             ha_snapshot,
             ha_execute,
@@ -1520,13 +1853,22 @@ fn main() {
             quit_app,
             set_panel_height,
             set_pin_popover,
+            set_keep_webview_alive,
             set_update_available,
             set_global_shortcut,
+            get_platform_capabilities,
             open_release_page,
             install_update,
             start_xiaomi_camera_bridge,
             bridge_hls_camera_stream,
-            stop_xiaomi_camera_bridge
+            stop_xiaomi_camera_bridge,
+            voice_get_status,
+            voice_select_model,
+            voice_set_custom_model_dir,
+            voice_download_model,
+            voice_delete_model,
+            voice_start_recording,
+            voice_stop_recording
         ])
         .setup(move |app| {
             sweep_stale_update_installers();
@@ -1535,65 +1877,91 @@ fn main() {
                     *guard = read_origin_store(&path);
                 }
             }
+            #[cfg(not(target_os = "linux"))]
             let _ = app.global_shortcut().register(default_shortcut);
             if let Some(main_win) = app.get_webview_window("main") {
+                #[cfg(target_os = "linux")]
+                if let Some(icon) = app.default_window_icon() {
+                    let _ = main_win.set_icon(icon.clone());
+                }
                 position_popover(&main_win, None);
-                let win_for_event = main_win.clone();
-                main_win.on_window_event(move |event| {
-                    if let WindowEvent::Focused(false) = event {
-                        if !PIN_POPOVER.load(Ordering::SeqCst) {
-                            LAST_FOCUS_LOSS_MS.store(now_epoch_ms(), Ordering::SeqCst);
-                            let _ = win_for_event.hide();
-                        }
-                    }
-                });
+                webview_lifecycle::attach_main_window_events(&main_win);
             }
 
-            let menu = build_tray_menu(app.handle(), Some("Alt+M"), None)?;
-
-            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
-                .tooltip("MenuBarMijia · 菜单栏米家 (Alt+M)")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "toggle" => toggle_main_window(app, None, false),
-                    "update" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            PIN_POPOVER.store(true, Ordering::SeqCst);
-                            position_popover(&window, None);
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                            let _ = window.eval(
-                                "window.dispatchEvent(new CustomEvent('menumijia:open-update'))",
-                            );
-                        } else if let Ok(url) = validated_release_url(RELEASE_PAGE_URL) {
-                            open_url_in_browser(&url);
-                        }
-                    }
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        position,
-                        ..
-                    } = event
-                    {
-                        toggle_main_window(tray.app_handle(), Some(position), true);
-                    }
-                });
-
-            if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
+            #[cfg(target_os = "linux")]
+            {
+                use ksni::blocking::TrayMethods;
+                let icon_pixmap = app
+                    .default_window_icon()
+                    .map(|icon| {
+                        vec![ksni::Icon {
+                            width: icon.width() as i32,
+                            height: icon.height() as i32,
+                            data: rgba_to_argb32(icon.rgba()),
+                        }]
+                    })
+                    .unwrap_or_default();
+                let tray = LinuxTray {
+                    app: app.handle().clone(),
+                    icon_pixmap,
+                    update_version: None,
+                };
+                let handle = tray
+                    .assume_sni_available(true)
+                    .spawn()
+                    .map_err(|error| format!("无法初始化 Linux StatusNotifierItem 托盘：{error}"))?;
+                if let Ok(mut guard) = LINUX_TRAY_HANDLE.write() {
+                    *guard = Some(handle);
+                }
+                webview_lifecycle::start_idle_watcher(app.handle().clone());
             }
 
-            let _tray = tray_builder.build(app)?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let menu = build_tray_menu(app.handle(), Some("Alt+M"), None)?;
+
+                let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                    .tooltip("MenuBarMijia · 菜单栏米家 (Alt+M)")
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "toggle" => ensure_or_toggle_main_window(app, None, false),
+                        "update" => open_update_panel_or_page(app),
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            position,
+                            ..
+                        } = event
+                        {
+                            ensure_or_toggle_main_window(tray.app_handle(), Some(position), true);
+                        }
+                    });
+
+                if let Some(icon) = app.default_window_icon() {
+                    tray_builder = tray_builder.icon(icon.clone());
+                }
+
+                let _tray = tray_builder.build(app)?;
+            }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running MenuBarMijia Windows application");
+        .build(tauri::generate_context!())
+        .expect("error while running MenuBarMijia Windows application")
+        .run(|_app_handle, event| match event {
+            // Keep the tray process alive after the idle Linux WebView window is destroyed.
+            tauri::RunEvent::ExitRequested { code: None, api, .. } => {
+                api.prevent_exit();
+            }
+            tauri::RunEvent::Exit => {
+                voice_linux::shutdown_voice_worker();
+            }
+            _ => {}
+        });
 }
 
 #[cfg(test)]
@@ -1623,6 +1991,14 @@ mod tests {
         check_url_allowed(&parsed, &extra(origins)).is_ok()
     }
 
+    fn test_invoke_url() -> reqwest::Url {
+        if cfg!(any(windows, target_os = "android")) {
+            "http://tauri.localhost".parse().expect("test app origin")
+        } else {
+            "tauri://localhost".parse().expect("test app origin")
+        }
+    }
+
     #[test]
     fn native_http_invoke_rejects_an_unconfigured_host() {
         let app = tauri::test::mock_builder()
@@ -1638,7 +2014,7 @@ mod tests {
                 cmd: "native_http".into(),
                 callback: tauri::ipc::CallbackFn(0),
                 error: tauri::ipc::CallbackFn(1),
-                url: "http://tauri.localhost".parse().expect("local app origin"),
+                url: test_invoke_url(),
                 body: tauri::ipc::InvokeBody::Json(serde_json::json!({
                     "url": "https://not-configured.invalid/private",
                     "method": "POST",
@@ -1781,7 +2157,7 @@ mod tests {
         let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .expect("isolated IPC window");
-        let invoke_url: reqwest::Url = "http://tauri.localhost".parse().expect("local app origin");
+        let invoke_url = test_invoke_url();
         let _grant = tauri::test::get_ipc_response(
             &window,
             tauri::webview::InvokeRequest {
@@ -1949,6 +2325,19 @@ mod tests {
     }
 
     #[test]
+    fn platform_capabilities_disable_global_hotkeys_on_linux() {
+        let capabilities = platform_capabilities();
+        if cfg!(target_os = "linux") {
+            assert_eq!(capabilities.platform, "linux");
+            assert!(!capabilities.global_hotkey);
+            assert!(capabilities.local_voice);
+        } else {
+            assert!(capabilities.global_hotkey);
+            assert!(!capabilities.local_voice);
+        }
+    }
+
+    #[test]
     fn validates_release_asset_urls_filenames_and_sha256() {
         assert!(validated_release_asset_url(
             "https://github.com/jryang1997/MenuBarMijia/releases/download/v1.1.4/MenuBarMijia-1.1.4-windows-x64-setup.exe"
@@ -1979,6 +2368,12 @@ mod tests {
             &reqwest::Url::parse("http://objects.githubusercontent.com/setup.exe").unwrap()
         ));
 
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            sanitize_installer_filename("MenuBarMijia-1.1.5-linux-x86_64.AppImage").ok(),
+            Some("MenuBarMijia-1.1.5-linux-x86_64.AppImage".to_string())
+        );
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(
             sanitize_installer_filename("MenuBarMijia-1.1.4-windows-x64-setup.exe").ok(),
             Some("MenuBarMijia-1.1.4-windows-x64-setup.exe".to_string())
@@ -1989,6 +2384,7 @@ mod tests {
             "dir\\setup.exe",
             "C:setup.exe",
             "payload.bat",
+            "payload.tar.gz",
             "",
         ] {
             assert!(sanitize_installer_filename(bad_name).is_err(), "{bad_name}");
@@ -2033,5 +2429,13 @@ mod tests {
         assert!(elevated_launch_powershell_command(false).contains("-ErrorAction Stop"));
         assert!(elevated_launch_powershell_command(true).contains("msiexec.exe"));
         assert!(elevated_launch_powershell_command(true).contains("-Verb RunAs"));
+    }
+
+    #[test]
+    fn rgba_to_argb32_converts_pixel_channels_to_network_order() {
+        assert_eq!(
+            rgba_to_argb32(&[0x11, 0x22, 0x33, 0xff, 0xaa, 0xbb, 0xcc, 0x80]),
+            vec![0xff, 0x11, 0x22, 0x33, 0x80, 0xaa, 0xbb, 0xcc]
+        );
     }
 }

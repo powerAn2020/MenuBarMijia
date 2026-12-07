@@ -1,5 +1,5 @@
 /**
- * Text catalog and language for the Windows control center (#52).
+ * Text catalog and language for the Tauri desktop control center (#52).
  *
  * Every user-visible string goes through `t("中文")`. The Chinese text is the key *and* the
  * Simplified Chinese value, English lives beside it in `CATALOG`, so a call site never carries two
@@ -191,7 +191,7 @@ const CATALOG: Readonly<Record<string, readonly [string, string]>> = {
   "二维码已过期，请重新获取": ["二维码已过期，请重新获取", "The QR code expired; request a new one"],
   "切换/重新扫码 (已登录 {user})": ["切换/重新扫码 (已登录 {user})", "Switch / rescan (signed in as {user})"],
   "请先扫码登录米家": ["请先扫码登录米家", "Sign in to Mi Home first"],
-  "Windows 端暂不支持 Home Assistant 连接": ["Windows 端暂不支持 Home Assistant 连接", "Home Assistant isn’t supported on Windows yet"],
+  "桌面版暂不支持 Home Assistant 连接": ["桌面版暂不支持 Home Assistant 连接", "Home Assistant isn’t supported in this desktop build yet"],
   "当前系统环境不支持离线语音识别，请直接输入文字指令。": ["当前系统环境不支持离线语音识别，请直接输入文字指令。", "On-device speech recognition isn’t available here; please type the command."],
 
   // Empty states
@@ -227,6 +227,7 @@ const CATALOG: Readonly<Record<string, readonly [string, string]>> = {
   "MenuBarMijia 控制中心": ["MenuBarMijia 控制中心", "MenuBarMijia control center"],
   "扫码直连你的真实米家设备": ["扫码直连你的真实米家设备", "Scan to connect your real devices"],
   "手机打开「米家 App → 扫一扫」即可直接同步全屋真实设备；常驻 Windows 右下角系统托盘，点击图标或按 Alt+M 随时弹出，点击外部自动收起。": ["手机打开「米家 App → 扫一扫」即可直接同步全屋真实设备；常驻 Windows 右下角系统托盘，点击图标或按 Alt+M 随时弹出，点击外部自动收起。", "Open “Mi Home → Scan” on your phone to sync your devices. The panel lives in the Windows tray: click the icon or press Alt+M to open it, and it hides when you click outside."],
+  "手机打开「米家 App → 扫一扫」即可直接同步全屋真实设备；应用常驻桌面托盘，打开托盘菜单并选择「打开/隐藏控制中心」显示面板，点击外部自动收起。": ["手机打开「米家 App → 扫一扫」即可直接同步全屋真实设备；应用常驻桌面托盘，打开托盘菜单并选择「打开/隐藏控制中心」显示面板，点击外部自动收起。", "Open “Mi Home → Scan” on your phone to sync your devices. The app stays in the desktop tray; open its tray menu and choose “Show/Hide Control Center” to show the panel, then click outside to hide it."],
   "云端服务器地区": ["云端服务器地区", "Cloud region"],
   "欧洲、印度、俄罗斯、新加坡、美区的米家账号请先选择对应地区，再扫码登录。": ["欧洲、印度、俄罗斯、新加坡、美区的米家账号请先选择对应地区，再扫码登录。", "For Europe, India, Russia, Singapore and US accounts, pick the matching region before scanning."],
   "OpenRouter API Key（可选，用于 Jev SystemOne 模糊意图决策）": ["OpenRouter API Key（可选，用于 Jev SystemOne 模糊意图决策）", "OpenRouter API key (optional, for Jev SystemOne intent decisions)"],
@@ -451,6 +452,41 @@ const CATALOG: Readonly<Record<string, readonly [string, string]>> = {
   "严重污染": ["严重污染", "Hazardous"],
   "空气质量": ["空气质量", "Air quality"],
   "滤芯余量": ["滤芯余量", "Filter life"],
+
+  // Linux local offline voice (sherpa-onnx)
+  "正在聆听，点击停止": ["正在聆听，点击停止", "Listening, click to stop"],
+  "正在离线识别语音…": ["正在离线识别语音…", "Transcribing offline…"],
+  "正在聆听本地语音，说完自动识别（再点麦克风停止）…": ["正在聆听本地语音，说完自动识别（再点麦克风停止）…", "Listening offline; auto-stops after speech (click mic to stop)…"],
+  "聆听中": ["聆听中", "Listening"],
+  "识别中": ["识别中", "Transcribing"],
+  "请先在设置中下载或指定本地离线语音模型。": ["请先在设置中下载或指定本地离线语音模型。", "Download or set a local offline voice model in Settings first."],
+  "请先下载或选择本地语音模型，然后再使用语音控制。": ["请先下载或选择本地语音模型，然后再使用语音控制。", "Download or select a local voice model before using voice control."],
+  "未识别到有效语音，请重试。": ["未识别到有效语音，请重试。", "No speech detected; please try again."],
+  "本地语音识别失败，请重试。": ["本地语音识别失败，请重试。", "Local voice recognition failed; please try again."],
+  "本地离线语音（sherpa-onnx）": ["本地离线语音（sherpa-onnx）", "Local Offline Voice (sherpa-onnx)"],
+  "已就绪": ["已就绪", "Ready"],
+  "未安装模型": ["未安装模型", "No model"],
+  "下载中…": ["下载中…", "Downloading…"],
+  "正在读取本地语音状态…": ["正在读取本地语音状态…", "Loading local voice status…"],
+  "推荐": ["推荐", "Recommended"],
+  "轻量": ["轻量", "Lightweight"],
+  "约 {size} MB": ["约 {size} MB", "~{size} MB"],
+  "中英日韩粤多语种高精度识别（推荐）": ["中英日韩粤多语种高精度识别（推荐）", "Multilingual high-accuracy recognition (Recommended)"],
+  "中文轻量快速识别": ["中文轻量快速识别", "Lightweight fast Chinese recognition"],
+  "当前使用": ["当前使用", "Active"],
+  "设为当前": ["设为当前", "Use"],
+  "下载": ["下载", "Download"],
+  "下载中 {percent}%": ["下载中 {percent}%", "Downloading {percent}%"],
+  "正在校验并解压模型…": ["正在校验并解压模型…", "Verifying and extracting model…"],
+  "本地模型已就绪": ["本地模型已就绪", "Local model ready"],
+  "已切换当前语音模型": ["已切换当前语音模型", "Active voice model updated"],
+  "已删除本地语音模型": ["已删除本地语音模型", "Local voice model deleted"],
+  "自定义本地模型目录（含 *.onnx 与 tokens.txt）": ["自定义本地模型目录（含 *.onnx 与 tokens.txt）", "Custom local model directory (with *.onnx and tokens.txt)"],
+  "应用目录": ["应用目录", "Apply"],
+  "恢复默认": ["恢复默认", "Reset"],
+  "已应用自定义模型目录": ["已应用自定义模型目录", "Custom model directory applied"],
+  "已恢复使用内置模型目录": ["已恢复使用内置模型目录", "Restored built-in model directory"],
+  "离线推理在独立子进程中按需运行，空闲 90 秒后自动退出并释放全部内存（待机 0 MB 占用）。": ["离线推理在独立子进程中按需运行，空闲 90 秒后自动退出并释放全部内存（待机 0 MB 占用）。", "Offline inference runs on demand in an isolated worker that exits after 90 s idle (0 MB idle memory footprint)."],
 };
 
 export const LANGUAGE_STORAGE_KEY = "menumijia.windows.language";

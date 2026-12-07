@@ -8,7 +8,9 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/core.test.ts tests/ui.test.ts tests/panelPrefs.test.ts tests/i18n.test.ts",
+    "test": "tsx --test tests/core.test.ts tests/ui.test.ts tests/panelPrefs.test.ts tests/i18n.test.ts tests/platform.test.ts",
+    "build:linux": "tauri build --config src-tauri/tauri.linux.conf.json -- --locked",
+    "build:linux:deb": "tauri build --bundles deb --config src-tauri/tauri.linux.conf.json -- --locked",
     "tauri": "tauri"
   },
   "devDependencies": {

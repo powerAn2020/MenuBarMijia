@@ -2213,3 +2213,348 @@ describe("GrokBall side attachment (#114)", () => {
     assert.equal(element(".cc-grok-ball").dataset.emotion, "34");
   });
 });
+
+describe("Keep-WebView-Alive & Linux local offline voice", () => {
+  function setupTauriVoiceHarness(options: {
+    localVoice: boolean;
+    ready?: boolean;
+    onInvoke?: (cmd: string, args: Record<string, unknown>) => unknown;
+  }) {
+    const keepCalls: boolean[] = [];
+    const voiceInvokes: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+    const callbacks = new Map<number, (payload: unknown) => void>();
+    const listeners = new Map<string, number[]>();
+    let nextCbId = 1;
+    let nextEventId = 1;
+
+    let status = {
+      supported: options.localVoice,
+      activeModelId: options.ready ? "sense-voice-int8" : null,
+      customModelDir: null as string | null,
+      ready: Boolean(options.ready),
+      recording: false,
+      transcribing: false,
+      downloadingModelId: null as string | null,
+      downloadPercent: null as number | null,
+      models: [
+        {
+          id: "sense-voice-int8",
+          name: "SenseVoice-small int8",
+          description: "中英日韩粤多语种高精度识别",
+          sizeMb: 228,
+          installed: Boolean(options.ready),
+        },
+        {
+          id: "paraformer-zh-small-int8",
+          name: "Paraformer-zh-small int8",
+          description: "中文轻量快速识别",
+          sizeMb: 75,
+          installed: false,
+        },
+      ],
+    };
+
+    const transformCallback = (cb: (response: unknown) => void) => {
+      const id = nextCbId++;
+      callbacks.set(id, cb);
+      return id;
+    };
+
+    const unregisterCallback = (id: number) => {
+      callbacks.delete(id);
+    };
+
+    const emitEvent = (event: string, payload: unknown) => {
+      for (const cbId of listeners.get(event) ?? []) {
+        callbacks.get(cbId)?.({ event, id: cbId, payload });
+      }
+    };
+
+    const invoke = async (cmd: string, args: Record<string, unknown> = {}): Promise<unknown> => {
+      if (cmd === "get_platform_capabilities") {
+        return {
+          platform: options.localVoice ? "linux" : "windows",
+          global_hotkey: !options.localVoice,
+          local_voice: options.localVoice,
+        };
+      }
+      if (cmd === "set_keep_webview_alive") {
+        keepCalls.push(Boolean(args["keep"]));
+        return undefined;
+      }
+      if (cmd === "plugin:event|listen") {
+        const event = String(args["event"]);
+        const handler = Number(args["handler"]);
+        const list = listeners.get(event) ?? [];
+        list.push(handler);
+        listeners.set(event, list);
+        return nextEventId++;
+      }
+      if (cmd === "voice_get_status") {
+        voiceInvokes.push({ cmd, args });
+        return structuredClone(status);
+      }
+      if (cmd === "voice_download_model") {
+        voiceInvokes.push({ cmd, args });
+        const modelId = String(args["modelId"]);
+        status = {
+          ...status,
+          activeModelId: modelId,
+          ready: true,
+          downloadingModelId: null,
+          downloadPercent: null,
+          models: status.models.map((m) => (m.id === modelId ? { ...m, installed: true } : m)),
+        };
+        return structuredClone(status);
+      }
+      if (cmd === "voice_select_model") {
+        voiceInvokes.push({ cmd, args });
+        const modelId = String(args["modelId"]);
+        status = { ...status, activeModelId: modelId, customModelDir: null, ready: true };
+        return structuredClone(status);
+      }
+      if (cmd === "voice_delete_model") {
+        voiceInvokes.push({ cmd, args });
+        const modelId = String(args["modelId"]);
+        const nextModels = status.models.map((m) => (m.id === modelId ? { ...m, installed: false } : m));
+        const nextActive = status.activeModelId === modelId ? (nextModels.find((m) => m.installed)?.id ?? null) : status.activeModelId;
+        status = {
+          ...status,
+          activeModelId: nextActive,
+          ready: Boolean(nextActive || status.customModelDir),
+          models: nextModels,
+        };
+        return structuredClone(status);
+      }
+      if (cmd === "voice_set_custom_model_dir") {
+        voiceInvokes.push({ cmd, args });
+        const dir = args["dir"] ? String(args["dir"]) : null;
+        if (dir === "/bad/dir") {
+          throw new Error("缺少 tokens.txt");
+        }
+        status = {
+          ...status,
+          customModelDir: dir,
+          ready: Boolean(dir || status.models.some((m) => m.installed)),
+        };
+        return structuredClone(status);
+      }
+      if (cmd === "voice_start_recording" || cmd === "voice_stop_recording") {
+        voiceInvokes.push({ cmd, args });
+      }
+      return options.onInvoke?.(cmd, args);
+    };
+
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      value: { invoke, transformCallback, unregisterCallback },
+      configurable: true,
+    });
+
+    return {
+      keepCalls,
+      voiceInvokes,
+      emitEvent,
+      setStatus(next: typeof status) {
+        status = next;
+      },
+      getStatus() {
+        return status;
+      },
+    };
+  }
+
+  it("invokes set_keep_webview_alive only when the keep-alive boolean changes", async () => {
+    const harness = setupTauriVoiceHarness({ localVoice: true, ready: true });
+    localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
+      connectionMode: "demo",
+      hasCompletedOnboarding: true,
+    }));
+
+    new MenuMijiaWindowsApp(element("#app"));
+    await setImmediate();
+    assert.deepEqual(harness.keepCalls, []);
+
+    // Trigger an action that creates an undo window -> false -> true (only once even across extra renders).
+    await click('[data-toggle-device="light.living_ceiling"]');
+    assert.deepEqual(harness.keepCalls, [true]);
+
+    // Scheduling a timer while undo is already active must NOT emit duplicate `true`.
+    await command("10分钟后关客厅灯");
+    assert.deepEqual(harness.keepCalls, [true]);
+
+    // Cancel the timer while undo is still active -> still `true`.
+    await click("[data-cancel-timer]");
+    assert.deepEqual(harness.keepCalls, [true]);
+
+    // Undo clears `lastUndoAction` -> true -> false.
+    await click("#btn-undo");
+    assert.deepEqual(harness.keepCalls, [true, false]);
+
+    // Recording & transcribing voice keep WebView alive, then idle releases it.
+    await click("#btn-mic");
+    assert.deepEqual(harness.keepCalls, [true, false, true]);
+    harness.emitEvent("voice:state", { phase: "transcribing" });
+    await setImmediate();
+    assert.deepEqual(harness.keepCalls, [true, false, true]);
+    harness.emitEvent("voice:state", { phase: "idle" });
+    await setImmediate();
+    assert.deepEqual(harness.keepCalls, [true, false, true, false]);
+  });
+
+  it("opens Settings with prompt when clicking mic before any local model is ready, then manages models and custom dir", async () => {
+    const harness = setupTauriVoiceHarness({ localVoice: true, ready: false });
+    localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
+      connectionMode: "demo",
+      hasCompletedOnboarding: true,
+    }));
+
+    new MenuMijiaWindowsApp(element("#app"));
+    await waitFor(() => harness.voiceInvokes.some((c) => c.cmd === "voice_get_status"));
+
+    // Click mic when no local model is ready -> opens Settings and shows guidance.
+    await click("#btn-mic");
+    await waitFor(() => document.querySelector("#voice-settings-section") !== null);
+    assert.match(textOf("#voice-settings-section"), /本地离线语音（sherpa-onnx）/);
+    assert.match(textOf("#voice-settings-section"), /SenseVoice-small int8/);
+    assert.match(textOf("#voice-settings-section"), /Paraformer-zh-small int8/);
+    assert.match(textOf("#voice-settings-section"), /90 秒/);
+    assert.match(textOf("#voice-settings-message"), /下载或选择本地语音模型/);
+    assert.equal(harness.voiceInvokes.some((c) => c.cmd === "voice_start_recording"), false);
+
+    // Emit download progress event while downloading -> progress bar renders and other downloads disable.
+    harness.emitEvent("voice:download-progress", {
+      modelId: "paraformer-zh-small-int8",
+      downloadedBytes: 30_000_000,
+      totalBytes: 75_000_000,
+      percent: 40,
+      phase: "downloading",
+    });
+    await setImmediate();
+    const progressEl = document.querySelector<HTMLElement>('.cc-voice-progress[aria-valuenow="40"]');
+    assert.ok(progressEl, "download progress bar displays 40%");
+    assert.equal((element('[data-voice-download="sense-voice-int8"]') as HTMLButtonElement).disabled, true);
+
+    // Once the in-flight download finishes, another model can be downloaded.
+    harness.emitEvent("voice:download-progress", {
+      modelId: "paraformer-zh-small-int8",
+      downloadedBytes: 75_000_000,
+      totalBytes: 75_000_000,
+      percent: 100,
+      phase: "done",
+    });
+    await waitFor(() => (element('[data-voice-download="sense-voice-int8"]') as HTMLButtonElement).disabled === false);
+
+    // Finish download via button click.
+    await click('[data-voice-download="sense-voice-int8"]');
+    await setImmediate();
+    assert.equal(harness.voiceInvokes.some((c) => c.cmd === "voice_download_model" && c.args["modelId"] === "sense-voice-int8"), true);
+    assert.match(textOf("#voice-status-badge"), /已就绪/);
+
+    // Download second model and switch active selection to it via voice_select_model.
+    await click('[data-voice-download="paraformer-zh-small-int8"]');
+    await setImmediate();
+    await click('[data-voice-select="sense-voice-int8"]');
+    await setImmediate();
+    assert.equal(harness.voiceInvokes.some((c) => c.cmd === "voice_select_model" && c.args["modelId"] === "sense-voice-int8"), true);
+    assert.equal(harness.getStatus().activeModelId, "sense-voice-int8");
+    await click('[data-voice-delete="paraformer-zh-small-int8"]');
+    await setImmediate();
+
+    // Invalid custom directory surfaces error; valid directory applies and can be reset.
+    const badDirInput = element("#settings-voice-custom-dir") as HTMLInputElement;
+    badDirInput.value = "/bad/dir";
+    badDirInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    await click("#btn-voice-apply-dir");
+    await setImmediate();
+    assert.match(textOf("#voice-settings-message"), /缺少 tokens\.txt/);
+
+    const validDirInput = element("#settings-voice-custom-dir") as HTMLInputElement;
+    validDirInput.value = "/opt/sherpa/custom";
+    validDirInput.dispatchEvent(new window.Event("input", { bubbles: true }));
+    await click("#btn-voice-apply-dir");
+    await setImmediate();
+    assert.ok(document.querySelector("#btn-voice-clear-dir"));
+
+    await click("#btn-voice-clear-dir");
+    await setImmediate();
+    assert.equal(harness.getStatus().customModelDir, null);
+
+    // Delete installed model returns status to not ready.
+    await click('[data-voice-delete="sense-voice-int8"]');
+    await setImmediate();
+    assert.match(textOf("#voice-status-badge"), /未安装模型/);
+  });
+
+  it("handles Linux voice recording, transcribing, command execution via voice:result, and voice:error", async () => {
+    const harness = setupTauriVoiceHarness({ localVoice: true, ready: true });
+    localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
+      connectionMode: "demo",
+      hasCompletedOnboarding: true,
+    }));
+
+    new MenuMijiaWindowsApp(element("#app"));
+    await waitFor(() => harness.voiceInvokes.some((c) => c.cmd === "voice_get_status"));
+
+    // Start recording.
+    await click("#btn-mic");
+    assert.equal(harness.voiceInvokes.some((c) => c.cmd === "voice_start_recording"), true);
+    assert.ok(element("#btn-mic").classList.contains("is-recording"));
+    assert.ok(element(".cc-spotlight-bar").classList.contains("is-recording"));
+    assert.equal(textOf("#voice-bar-status"), "聆听中");
+
+    // Manual stop while recording.
+    await click("#btn-mic");
+    assert.equal(harness.voiceInvokes.some((c) => c.cmd === "voice_stop_recording"), true);
+
+    // Transition to transcribing.
+    harness.emitEvent("voice:state", { phase: "transcribing" });
+    await setImmediate();
+    assert.ok(element("#btn-mic").classList.contains("is-transcribing"));
+    assert.equal((element("#btn-mic") as HTMLButtonElement).disabled, true);
+    assert.ok(element(".cc-spotlight-bar").classList.contains("is-transcribing"));
+    assert.equal(textOf("#voice-bar-status"), "识别中");
+
+    // Receive transcript result -> executes natural command.
+    harness.emitEvent("voice:result", { text: "关闭客厅吸顶灯" });
+    await waitFor(() => /已关闭/.test(tile("light.living_ceiling")));
+    assert.equal(element("#btn-mic").classList.contains("is-transcribing"), false);
+
+    // Receive voice error -> resets state and surfaces error banner.
+    harness.emitEvent("voice:state", { phase: "recording" });
+    await setImmediate();
+    harness.emitEvent("voice:error", { message: "未检测到可用麦克风" });
+    await setImmediate();
+    assert.equal(element("#btn-mic").classList.contains("is-recording"), false);
+    assert.match(textOf(".cc-feedback-card.is-error"), /未检测到可用麦克风/);
+  });
+
+  it("hides the local voice Settings section when local_voice is false and translates cleanly in English", async () => {
+    setupTauriVoiceHarness({ localVoice: false, ready: false });
+    localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
+      connectionMode: "demo",
+      hasCompletedOnboarding: true,
+      interfaceLanguage: "en",
+    }));
+
+    new MenuMijiaWindowsApp(element("#app"));
+    await setImmediate();
+    await click("#btn-settings");
+    assert.equal(document.querySelector("#voice-settings-section"), null);
+
+    // Now test English rendering with local_voice: true.
+    const harnessLinux = setupTauriVoiceHarness({ localVoice: true, ready: true });
+    localStorage.setItem("menumijia.windows.settings.v2", JSON.stringify({
+      connectionMode: "demo",
+      hasCompletedOnboarding: true,
+      interfaceLanguage: "en",
+    }));
+    document.body.innerHTML = '<div id="app"></div>';
+    new MenuMijiaWindowsApp(element("#app"));
+    await waitFor(() => harnessLinux.voiceInvokes.some((c) => c.cmd === "voice_get_status"));
+    await click("#btn-settings");
+    const sectionText = textOf("#voice-settings-section");
+    assert.match(sectionText, /Local Offline Voice \(sherpa-onnx\)/);
+    assert.match(sectionText, /90 s idle/);
+    assert.doesNotMatch(sectionText, /本地离线语音/);
+  });
+});

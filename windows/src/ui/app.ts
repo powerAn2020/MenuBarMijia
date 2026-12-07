@@ -137,11 +137,32 @@ import {
   temperatureSymbol,
   toCelsius,
 } from "../core/temperature.js";
+import {
+  type NormalizedPlatformCapabilities,
+  type VoiceDownloadProgressEvent,
+  type VoiceErrorEvent,
+  type VoiceResultEvent,
+  type VoiceStateEvent,
+  type VoiceStatus,
+  defaultGlobalHotkeyEnabled,
+  normalizePlatformCapabilities,
+  shouldKeepWebviewAlive,
+} from "../core/platform.js";
+
+// The native capability query is authoritative for packaged builds; the UA
+// fallback keeps browser previews aligned with the desktop platform.
+const GLOBAL_HOTKEY_DEFAULT_ENABLED =
+  typeof navigator === "undefined" ? true : defaultGlobalHotkeyEnabled(navigator.userAgent);
 
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: {
       invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      transformCallback?: <T = unknown>(callback: (response: T) => void, once?: boolean) => number;
+      unregisterCallback?: (id: number) => void;
+    };
+    __TAURI_EVENT_PLUGIN_INTERNALS__?: {
+      unregisterListener?: (event: string, eventId: number) => void;
     };
     webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
     SpeechRecognition?: new () => SpeechRecognitionInstance;
@@ -488,6 +509,34 @@ function invokeTauriVoid(cmd: string, args?: Record<string, unknown>): void {
   }
 }
 
+async function listenTauriEvent<T>(
+  event: string,
+  handler: (payload: T) => void,
+): Promise<(() => void) | null> {
+  const internals = window.__TAURI_INTERNALS__;
+  if (!internals?.invoke || !internals.transformCallback) return null;
+  const callbackId = internals.transformCallback<{ payload?: T }>((evt) => {
+    if (evt && typeof evt === "object" && "payload" in evt) {
+      handler(evt.payload as T);
+    }
+  }, false);
+  try {
+    const eventId = await internals.invoke<number>("plugin:event|listen", {
+      event,
+      target: { kind: "Any" },
+      handler: callbackId,
+    });
+    return () => {
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__?.unregisterListener?.(event, eventId);
+      internals.unregisterCallback?.(callbackId);
+      void internals.invoke("plugin:event|unlisten", { event, eventId }).catch(() => undefined);
+    };
+  } catch {
+    internals.unregisterCallback?.(callbackId);
+    return null;
+  }
+}
+
 interface LoadedSettings {
   readonly settings: PersistedSettings;
   /** An old localStorage copy still contains secrets that must move to the credential manager (#28). */
@@ -596,7 +645,9 @@ function loadSettings(): LoadedSettings {
             parsed.temperatureUnit === "celsius" || parsed.temperatureUnit === "fahrenheit"
               ? parsed.temperatureUnit
               : "system",
-          enableGlobalHotkey: typeof parsed.enableGlobalHotkey === "boolean" ? parsed.enableGlobalHotkey : true,
+          enableGlobalHotkey:
+            GLOBAL_HOTKEY_DEFAULT_ENABLED &&
+            (typeof parsed.enableGlobalHotkey === "boolean" ? parsed.enableGlobalHotkey : true),
           globalHotkey: normalizeGlobalShortcut(parsed.globalHotkey),
           cameraStreamURLs:
             parsed.cameraStreamURLs && typeof parsed.cameraStreamURLs === "object"
@@ -645,7 +696,7 @@ function loadSettings(): LoadedSettings {
       selectedHomeId: null,
       interfaceLanguage: "system",
       temperatureUnit: "system",
-      enableGlobalHotkey: true,
+      enableGlobalHotkey: GLOBAL_HOTKEY_DEFAULT_ENABLED,
       globalHotkey: DEFAULT_GLOBAL_SHORTCUT,
       cameraStreamURLs: {},
     },
@@ -653,7 +704,7 @@ function loadSettings(): LoadedSettings {
   };
 }
 
-/** Writes settings without credentials; secrets belong to the Windows Credential Manager (#28). */
+/** Writes settings without credentials; secrets belong to the platform desktop keyring (#28). */
 function writeSettingsForStorage(settings: PersistedSettings): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizeSettingsForStorage(settings)));
@@ -832,6 +883,17 @@ export class MenuMijiaWindowsApp {
   private isRecordingHotkey = false;
   private hotkeyNeedsHint = false;
   private hotkeyRegistrationError: string | null = null;
+  private platformGlobalHotkeyEnabled = GLOBAL_HOTKEY_DEFAULT_ENABLED;
+  private platformCapabilitiesLoaded = false;
+  private platformLocalVoiceSupported = false;
+  private isTranscribingVoice = false;
+  private voiceStatus: VoiceStatus | null = null;
+  private voiceStatusLoading = false;
+  private voiceDownloadProgress: VoiceDownloadProgressEvent | null = null;
+  private voiceSettingsMessage: { text: string; isError: boolean } | null = null;
+  private voiceCustomDirDraft: string | null = null;
+  private voiceEventsSubscribed = false;
+  private lastKeepWebviewAlive = false;
 
   constructor(private readonly root: HTMLElement) {
     this.specResolver = new MiotSpecResolver(
@@ -869,7 +931,7 @@ export class MenuMijiaWindowsApp {
       this.openSettingsSheet();
     });
     this.applyPanelHeight();
-    void this.applyGlobalHotkey();
+    void this.initializePlatform();
     this.startTimerLoop();
     this.restoreUpdateState();
     this.render();
@@ -882,8 +944,8 @@ export class MenuMijiaWindowsApp {
   }
 
   /**
-   * First run after this version: move the plaintext copy into the Windows Credential
-   * Manager, then rewrite localStorage without secrets (#28). Later runs read only the
+   * First run after this version: move the plaintext copy into the platform credential
+   * store, then rewrite localStorage without secrets (#28). Later runs read only the
    * credential store, so an upgrade needs no QR login again.
    */
   private initializeCredentials(): void {
@@ -933,7 +995,7 @@ export class MenuMijiaWindowsApp {
       if (this.settings.connectionMode === "homeAssistant") void this.refreshHADevices();
     } catch {
       if (this.settings.connectionMode === "homeAssistant") {
-        this.haConnectionError = "Home Assistant credentials could not be loaded. Check Windows Credential Manager.";
+        this.haConnectionError = "Home Assistant credentials could not be loaded. Check the desktop keyring.";
         this.render();
       }
     }
@@ -980,6 +1042,181 @@ export class MenuMijiaWindowsApp {
     const invoke = window.__TAURI_INTERNALS__?.invoke;
     if (!invoke) return;
     this.endpointSubmission = invoke("set_service_endpoints", { assistantUrl, haUrl }).catch(() => undefined);
+  }
+
+  private async loadPlatformCapabilities(): Promise<void> {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke) return;
+    try {
+      const raw = await invoke<Record<string, unknown>>("get_platform_capabilities");
+      const caps: NormalizedPlatformCapabilities = normalizePlatformCapabilities(raw);
+      this.platformCapabilitiesLoaded = true;
+      let changed = false;
+      if (caps.platform === "linux" || caps.globalHotkey === false) {
+        this.platformGlobalHotkeyEnabled = false;
+        this.settings.enableGlobalHotkey = false;
+        this.hotkeyRegistrationError = null;
+        changed = true;
+      }
+      if (caps.localVoice) {
+        this.platformLocalVoiceSupported = true;
+        changed = true;
+      }
+      if (changed) {
+        this.render();
+      }
+      if (caps.localVoice) {
+        await this.subscribeVoiceEvents();
+        await this.refreshVoiceStatus();
+      }
+    } catch {
+      this.platformCapabilitiesLoaded = true;
+      // Older builds do not expose the capability command; retain the WebView fallback.
+    }
+  }
+
+  private async subscribeVoiceEvents(): Promise<void> {
+    if (this.voiceEventsSubscribed) return;
+    this.voiceEventsSubscribed = true;
+    await Promise.all([
+      listenTauriEvent<VoiceStateEvent>("voice:state", (payload) => {
+        const phase = payload?.phase;
+        if (phase === "recording") {
+          this.isListeningVoice = true;
+          this.isTranscribingVoice = false;
+        } else if (phase === "transcribing") {
+          this.isListeningVoice = false;
+          this.isTranscribingVoice = true;
+        } else {
+          this.isListeningVoice = false;
+          this.isTranscribingVoice = false;
+        }
+        if (this.voiceStatus) {
+          this.voiceStatus = {
+            ...this.voiceStatus,
+            recording: this.isListeningVoice,
+            transcribing: this.isTranscribingVoice,
+          };
+        }
+        this.syncGrokBallEmotion();
+        this.render();
+      }),
+      listenTauriEvent<VoiceResultEvent>("voice:result", (payload) => {
+        this.isListeningVoice = false;
+        this.isTranscribingVoice = false;
+        if (this.voiceStatus) {
+          this.voiceStatus = { ...this.voiceStatus, recording: false, transcribing: false };
+        }
+        const text = typeof payload?.text === "string" ? payload.text.trim() : "";
+        this.isShowingAssistantBar = true;
+        if (text) {
+          const inputEl = this.root.querySelector<HTMLInputElement>("#command-input");
+          if (inputEl) inputEl.value = "";
+          this.render();
+          void this.handleNaturalCommand(text);
+        } else {
+          this.replyBanner = {
+            text: t("未识别到有效语音，请重试。"),
+            source: t("语音提示"),
+          };
+          this.render();
+        }
+      }),
+      listenTauriEvent<VoiceErrorEvent>("voice:error", (payload) => {
+        this.isListeningVoice = false;
+        this.isTranscribingVoice = false;
+        if (this.voiceStatus) {
+          this.voiceStatus = { ...this.voiceStatus, recording: false, transcribing: false };
+        }
+        const message = typeof payload?.message === "string" && payload.message.trim()
+          ? payload.message.trim()
+          : t("本地语音识别失败，请重试。");
+        this.isShowingAssistantBar = true;
+        this.replyBanner = {
+          text: message,
+          source: t("语音提示"),
+          isError: true,
+        };
+        if (this.activeSheet === "settings") {
+          this.voiceSettingsMessage = { text: message, isError: true };
+        }
+        this.syncGrokBallEmotion();
+        this.render();
+      }),
+      listenTauriEvent<VoiceDownloadProgressEvent>("voice:download-progress", (payload) => {
+        if (!payload?.modelId) return;
+        this.voiceDownloadProgress = payload;
+        if (payload.phase === "done" || payload.phase === "ready") {
+          if (this.voiceStatus) {
+            this.voiceStatus = {
+              ...this.voiceStatus,
+              downloadingModelId: null,
+              downloadPercent: null,
+            };
+          }
+          void this.refreshVoiceStatus();
+          return;
+        }
+        if (payload.phase === "error") {
+          this.voiceDownloadProgress = null;
+          if (this.voiceStatus) {
+            this.voiceStatus = {
+              ...this.voiceStatus,
+              downloadingModelId: null,
+              downloadPercent: null,
+            };
+          }
+          this.render();
+          return;
+        }
+        const computedPercent =
+          typeof payload.percent === "number"
+            ? payload.percent
+            : payload.totalBytes && payload.totalBytes > 0
+              ? (payload.downloadedBytes / payload.totalBytes) * 100
+              : null;
+        if (this.voiceStatus) {
+          this.voiceStatus = {
+            ...this.voiceStatus,
+            downloadingModelId: payload.modelId,
+            downloadPercent: computedPercent,
+          };
+        }
+        this.render();
+      }),
+    ]);
+  }
+
+  private async refreshVoiceStatus(): Promise<void> {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke || !this.platformLocalVoiceSupported) return;
+    this.voiceStatusLoading = true;
+    try {
+      const status = await invoke<VoiceStatus>("voice_get_status");
+      this.applyVoiceStatus(status);
+    } catch {
+      // Keep existing cached status if query fails transiently.
+    } finally {
+      this.voiceStatusLoading = false;
+      this.render();
+    }
+  }
+
+  private applyVoiceStatus(status: VoiceStatus): void {
+    this.voiceStatus = status;
+    this.isListeningVoice = Boolean(status.recording);
+    this.isTranscribingVoice = Boolean(status.transcribing);
+    if (!status.downloadingModelId && this.voiceDownloadProgress?.phase === "done") {
+      this.voiceDownloadProgress = null;
+    }
+    if (this.voiceCustomDirDraft === null) {
+      this.voiceCustomDirDraft = status.customModelDir ?? "";
+    }
+  }
+
+  private async initializePlatform(): Promise<void> {
+    await this.loadPlatformCapabilities();
+    await this.applyGlobalHotkey();
   }
 
   /** Restores the last known release so an update found yesterday still shows after a restart. */
@@ -1029,7 +1266,7 @@ export class MenuMijiaWindowsApp {
           method: "GET",
           headers: {
             Accept: "application/vnd.github+json",
-            "User-Agent": "MenuBarMijia-Windows",
+            "User-Agent": "MenuBarMijia-Desktop",
           },
           timeoutMs: 8000,
         }),
@@ -1066,9 +1303,16 @@ export class MenuMijiaWindowsApp {
 
   private openSettingsSheet(): void {
     this.activeSheet = "settings";
+    this.voiceSettingsMessage = null;
+    if (this.voiceStatus) {
+      this.voiceCustomDirDraft = this.voiceStatus.customModelDir ?? "";
+    }
     invokeTauriVoid("set_pin_popover", { pin: true });
     this.render();
     void this.checkForAppUpdate(false);
+    if (this.platformLocalVoiceSupported) {
+      void this.refreshVoiceStatus();
+    }
   }
 
   private openUpdatePage(): void {
@@ -1115,6 +1359,11 @@ export class MenuMijiaWindowsApp {
    * unregistering immediately when disabled (Coding Standard #3) and surfacing conflicts.
    */
   private async applyGlobalHotkey(): Promise<void> {
+    if (!this.platformGlobalHotkeyEnabled) {
+      this.settings.enableGlobalHotkey = false;
+      this.hotkeyRegistrationError = null;
+      return;
+    }
     const enabled = this.settings.enableGlobalHotkey;
     const shortcut = normalizeGlobalShortcut(this.settings.globalHotkey);
     this.settings.globalHotkey = shortcut;
@@ -1130,6 +1379,10 @@ export class MenuMijiaWindowsApp {
       await invoke("set_global_shortcut", { enabled, shortcut });
       this.hotkeyRegistrationError = null;
     } catch {
+      if (!this.platformCapabilitiesLoaded) {
+        this.hotkeyRegistrationError = null;
+        return;
+      }
       this.hotkeyRegistrationError = enabled ? t("这个组合已被其他应用占用，换一个再试。") : null;
     }
     if (this.activeSheet === "settings") {
@@ -1220,6 +1473,8 @@ export class MenuMijiaWindowsApp {
 
       if (changed) {
         this.render();
+      } else {
+        this.syncKeepWebviewAlive();
       }
 
       if (
@@ -1234,6 +1489,20 @@ export class MenuMijiaWindowsApp {
     }, 1000);
   }
 
+  private syncKeepWebviewAlive(): void {
+    const keep = shouldKeepWebviewAlive({
+      scheduledCommandCount: this.scheduledCommands.length,
+      isPollingQR: this.isPollingQR,
+      isListeningVoice: this.isListeningVoice,
+      isTranscribingVoice: this.isTranscribingVoice,
+      isEditingLayout: this.isEditingLayout,
+      hasPendingUndo: this.lastUndoAction !== null,
+    });
+    if (keep === this.lastKeepWebviewAlive) return;
+    this.lastKeepWebviewAlive = keep;
+    invokeTauriVoid("set_keep_webview_alive", { keep });
+  }
+
   /** The tray popover hides when it loses focus, so focus means it is on screen. */
   private isPanelVisible(): boolean {
     return document.visibilityState !== "hidden" && document.hasFocus();
@@ -1245,6 +1514,7 @@ export class MenuMijiaWindowsApp {
       this.activeSheet !== "none" ||
       this.pointerIsDown ||
       this.isListeningVoice ||
+      this.isTranscribingVoice ||
       this.draggingId !== null ||
       this.isEditingLayout ||
       this.isHomeMenuOpen ||
@@ -2232,7 +2502,7 @@ export class MenuMijiaWindowsApp {
       timeBucket: timeBucketLabel(new Date(now).getHours()),
       activeDeviceCount: this.activeDeviceCount,
       speechListening: this.isListeningVoice,
-      assistantState: this.isResolvingIntent ? "thinking" : this.pendingSuggestions.length > 0 ? "awaitingChoice" : "idle",
+      assistantState: this.isResolvingIntent || this.isTranscribingVoice ? "thinking" : this.pendingSuggestions.length > 0 ? "awaitingChoice" : "idle",
       isRecommending: this.isRefreshingProactive,
       hasErrorToast: this.replyBanner?.isError === true || Boolean(this.haConnectionError),
       isStageExpanded: this.isGrokBallStageExpanded,
@@ -2351,6 +2621,7 @@ export class MenuMijiaWindowsApp {
     this.lastUndoAction = null;
     this.pendingCloudConsent = null;
     this.pendingSuggestions = [];
+    this.syncKeepWebviewAlive();
   }
 
   private async performUndo(): Promise<void> {
@@ -2575,15 +2846,30 @@ export class MenuMijiaWindowsApp {
   }
 
   private toggleVoiceInput(): void {
+    if (this.isTranscribingVoice) return;
+
+    const SpeechCtor = window.SpeechRecognition ?? window.webkitSpeechRecognition;
     if (this.isListeningVoice) {
-      this.speechRecognition?.stop();
+      if (this.speechRecognition) {
+        this.speechRecognition.stop();
+        this.isListeningVoice = false;
+        this.render();
+        return;
+      }
+      if (this.platformLocalVoiceSupported) {
+        void this.stopLocalVoiceRecording();
+        return;
+      }
       this.isListeningVoice = false;
       this.render();
       return;
     }
 
-    const SpeechCtor = window.SpeechRecognition ?? window.webkitSpeechRecognition;
     if (!SpeechCtor) {
+      if (this.platformLocalVoiceSupported) {
+        void this.startLocalVoiceRecording();
+        return;
+      }
       this.isShowingAssistantBar = true;
       this.replyBanner = {
         text: t("当前系统环境不支持离线语音识别，请直接输入文字指令。"),
@@ -2621,6 +2907,141 @@ export class MenuMijiaWindowsApp {
     this.isListeningVoice = true;
     this.render();
     recognition.start();
+  }
+
+  private async startLocalVoiceRecording(): Promise<void> {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke) return;
+    if (!this.voiceStatus) {
+      await this.refreshVoiceStatus();
+    }
+    if (!this.voiceStatus?.ready) {
+      this.isShowingAssistantBar = true;
+      this.replyBanner = {
+        text: t("请先在设置中下载或指定本地离线语音模型。"),
+        source: t("语音提示"),
+      };
+      this.openSettingsSheet();
+      this.voiceSettingsMessage = {
+        text: t("请先下载或选择本地语音模型，然后再使用语音控制。"),
+        isError: false,
+      };
+      this.render();
+      this.root.querySelector<HTMLElement>("#voice-settings-section")?.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
+    this.isShowingAssistantBar = true;
+    this.isListeningVoice = true;
+    this.isTranscribingVoice = false;
+    this.render();
+    try {
+      await invoke("voice_start_recording");
+    } catch (err) {
+      this.isListeningVoice = false;
+      this.isTranscribingVoice = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.replyBanner = {
+        text: msg || t("本地语音识别失败，请重试。"),
+        source: t("语音提示"),
+        isError: true,
+      };
+      this.render();
+    }
+  }
+
+  private async stopLocalVoiceRecording(): Promise<void> {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke) return;
+    try {
+      await invoke("voice_stop_recording");
+    } catch (err) {
+      this.isListeningVoice = false;
+      this.isTranscribingVoice = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.replyBanner = {
+        text: msg || t("本地语音识别失败，请重试。"),
+        source: t("语音提示"),
+        isError: true,
+      };
+      this.render();
+    }
+  }
+
+  private async selectVoiceModel(modelId: string): Promise<void> {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke) return;
+    this.voiceSettingsMessage = null;
+    try {
+      const status = await invoke<VoiceStatus>("voice_select_model", { modelId });
+      this.applyVoiceStatus(status);
+      this.voiceCustomDirDraft = status.customModelDir ?? "";
+      this.voiceSettingsMessage = { text: t("已切换当前语音模型"), isError: false };
+    } catch (err) {
+      this.voiceSettingsMessage = { text: err instanceof Error ? err.message : String(err), isError: true };
+    }
+    this.render();
+  }
+
+  private async downloadVoiceModel(modelId: string): Promise<void> {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke) return;
+    this.voiceSettingsMessage = null;
+    this.voiceDownloadProgress = {
+      modelId,
+      downloadedBytes: 0,
+      totalBytes: null,
+      percent: 0,
+      phase: "downloading",
+    };
+    this.render();
+    try {
+      const status = await invoke<VoiceStatus>("voice_download_model", { modelId });
+      this.applyVoiceStatus(status);
+      if (!status.downloadingModelId) {
+        this.voiceDownloadProgress = null;
+        if (status.ready) {
+          this.voiceSettingsMessage = { text: t("本地模型已就绪"), isError: false };
+        }
+      }
+    } catch (err) {
+      this.voiceDownloadProgress = null;
+      this.voiceSettingsMessage = { text: err instanceof Error ? err.message : String(err), isError: true };
+      await this.refreshVoiceStatus();
+    }
+    this.render();
+  }
+
+  private async deleteVoiceModel(modelId: string): Promise<void> {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke) return;
+    this.voiceSettingsMessage = null;
+    try {
+      const status = await invoke<VoiceStatus>("voice_delete_model", { modelId });
+      this.applyVoiceStatus(status);
+      this.voiceSettingsMessage = { text: t("已删除本地语音模型"), isError: false };
+    } catch (err) {
+      this.voiceSettingsMessage = { text: err instanceof Error ? err.message : String(err), isError: true };
+    }
+    this.render();
+  }
+
+  private async applyCustomVoiceDir(dir: string | null): Promise<void> {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (!invoke) return;
+    const normalized = dir && dir.trim().length > 0 ? dir.trim() : null;
+    this.voiceSettingsMessage = null;
+    try {
+      const status = await invoke<VoiceStatus>("voice_set_custom_model_dir", { dir: normalized });
+      this.applyVoiceStatus(status);
+      this.voiceCustomDirDraft = status.customModelDir ?? "";
+      this.voiceSettingsMessage = {
+        text: normalized ? t("已应用自定义模型目录") : t("已恢复使用内置模型目录"),
+        isError: false,
+      };
+    } catch (err) {
+      this.voiceSettingsMessage = { text: err instanceof Error ? err.message : String(err), isError: true };
+    }
+    this.render();
   }
 
   private async startXiaomiQRLogin(): Promise<void> {
@@ -2817,6 +3238,7 @@ export class MenuMijiaWindowsApp {
     this.applyDragOffset();
     this.animateEntrance = false;
     this.poppedDeviceId = null;
+    this.syncKeepWebviewAlive();
   }
 
   private renderNow(): void {
@@ -2856,11 +3278,12 @@ export class MenuMijiaWindowsApp {
 
             <div class="cc-header-controls">
               <button
-                class="cc-circle-btn ${this.isListeningVoice ? "is-recording" : ""}"
+                class="cc-circle-btn ${this.isListeningVoice ? "is-recording" : ""} ${this.isTranscribingVoice ? "is-transcribing" : ""}"
                 id="btn-mic"
-                title="${t("语音控制")}"
-                aria-label="${t("语音控制")}"
+                title="${this.isListeningVoice ? t("正在聆听，点击停止") : this.isTranscribingVoice ? t("正在离线识别语音…") : t("语音控制")}"
+                aria-label="${this.isListeningVoice ? t("正在聆听，点击停止") : this.isTranscribingVoice ? t("正在离线识别语音…") : t("语音控制")}"
                 aria-pressed="${this.isListeningVoice}"
+                ${this.isTranscribingVoice ? "disabled" : ""}
               >
                 ${SF_ICONS.micFill}
               </button>
@@ -2892,22 +3315,29 @@ export class MenuMijiaWindowsApp {
           this.isShowingAssistantBar
             ? `
           <section class="cc-assistant-section">
-            <div class="cc-spotlight-bar">
+            <div class="cc-spotlight-bar ${this.isListeningVoice ? "is-recording" : this.isTranscribingVoice ? "is-transcribing" : ""}">
               <span class="cc-spotlight-icon">${SF_ICONS.sparkles}</span>
               <input
                 id="command-input"
                 class="cc-spotlight-input"
                 type="text"
-                placeholder="${t("说一句：我困了 / 调低两度 / 10分钟后关灯 / 撤销...")}"
+                placeholder="${this.isListeningVoice ? t("正在聆听本地语音，说完自动识别（再点麦克风停止）…") : this.isTranscribingVoice ? t("正在离线识别语音…") : t("说一句：我困了 / 调低两度 / 10分钟后关灯 / 撤销...")}"
                 aria-label="${t("自然语言指令")}"
-                ${this.isResolvingIntent ? "disabled" : ""}
+                ${this.isResolvingIntent || this.isTranscribingVoice ? "disabled" : ""}
               />
+              ${
+                this.isListeningVoice
+                  ? `<span class="cc-voice-pill is-recording" id="voice-bar-status">${t("聆听中")}</span>`
+                  : this.isTranscribingVoice
+                    ? `<span class="cc-voice-pill is-transcribing" id="voice-bar-status">${t("识别中")}</span>`
+                    : ""
+              }
               <button
                 id="btn-send"
                 class="cc-spotlight-send"
                 title="${t("执行指令 (Enter)")}"
                 aria-label="${t("执行指令")}"
-                ${this.isResolvingIntent ? "disabled" : ""}
+                ${this.isResolvingIntent || this.isTranscribingVoice ? "disabled" : ""}
               >
                 ${SF_ICONS.arrowUpCircle}
               </button>
@@ -4234,7 +4664,7 @@ export class MenuMijiaWindowsApp {
 
           <h2 class="cc-sheet-title">${t("扫码直连你的真实米家设备")}</h2>
           <p class="cc-sheet-desc">
-            ${t("手机打开「米家 App → 扫一扫」即可直接同步全屋真实设备；常驻 Windows 右下角系统托盘，点击图标或按 Alt+M 随时弹出，点击外部自动收起。")}
+            ${t("手机打开「米家 App → 扫一扫」即可直接同步全屋真实设备；应用常驻桌面托盘，打开托盘菜单并选择「打开/隐藏控制中心」显示面板，点击外部自动收起。")}
           </p>
 
           <div class="cc-field">
@@ -4341,7 +4771,7 @@ export class MenuMijiaWindowsApp {
             <input id="settings-climate-panel" type="checkbox" ${this.settings.climatePanel ? "checked" : ""} />
           </div>
 
-          <div class="cc-field">
+          ${this.platformGlobalHotkeyEnabled ? `<div class="cc-field">
             <div class="cc-field-row">
               <label for="settings-enable-hotkey">${t("启用全局呼出快捷键")}</label>
               <input id="settings-enable-hotkey" type="checkbox" ${this.settings.enableGlobalHotkey ? "checked" : ""} />
@@ -4380,7 +4810,9 @@ export class MenuMijiaWindowsApp {
                    </div>`
                 : ""
             }
-          </div>
+          </div>` : ""}
+
+          ${this.platformLocalVoiceSupported ? this.renderLocalVoiceSection() : ""}
 
           <div class="cc-field">
             <label>${t("设备数据源")}</label>
@@ -4552,6 +4984,128 @@ export class MenuMijiaWindowsApp {
             <button class="cc-btn-primary" id="btn-save-settings">${t("完成并保存")}</button>
           </div>
         </div>
+      </div>
+    `;
+  }
+
+  private renderLocalVoiceSection(): string {
+    const status = this.voiceStatus;
+    const progress = this.voiceDownloadProgress;
+    const activeDownloadId = progress?.modelId ?? status?.downloadingModelId ?? null;
+    const isBusy = Boolean(activeDownloadId) || this.isListeningVoice || this.isTranscribingVoice;
+    const statusLabel = activeDownloadId
+      ? t("下载中…")
+      : status?.ready
+        ? t("已就绪")
+        : t("未安装模型");
+    const statusClass = activeDownloadId
+      ? "is-busy"
+      : status?.ready
+        ? "is-ready"
+        : "is-empty";
+    const customDirValue = this.voiceCustomDirDraft ?? status?.customModelDir ?? "";
+
+    return `
+      <div class="cc-field cc-voice-card" id="voice-settings-section">
+        <div class="cc-update-row">
+          <label>${t("本地离线语音（sherpa-onnx）")}</label>
+          <span class="cc-voice-status-badge ${statusClass}" id="voice-status-badge">${statusLabel}</span>
+        </div>
+        ${
+          !status
+            ? `<p class="cc-field-hint">${this.voiceStatusLoading ? t("正在读取本地语音状态…") : t("未安装模型")}</p>`
+            : `<div class="cc-voice-models">
+                ${status.models
+                  .map((model) => {
+                    const isRecommended = model.id === "sense-voice-int8";
+                    const isLightweight = model.id === "paraformer-zh-small-int8";
+                    const isActive = status.activeModelId === model.id && !status.customModelDir && model.installed;
+                    const isDownloadingThis = activeDownloadId === model.id;
+                    const rawPercent =
+                      progress && progress.modelId === model.id
+                        ? (progress.percent ??
+                          (progress.totalBytes && progress.totalBytes > 0
+                            ? (progress.downloadedBytes / progress.totalBytes) * 100
+                            : 0))
+                        : (status.downloadPercent ?? 0);
+                    const pct = Math.max(0, Math.min(100, Math.round(rawPercent)));
+                    const isExtracting = progress?.modelId === model.id && progress.phase === "extracting";
+                    const desc =
+                      model.id === "sense-voice-int8"
+                        ? t("中英日韩粤多语种高精度识别（推荐）")
+                        : model.id === "paraformer-zh-small-int8"
+                          ? t("中文轻量快速识别")
+                          : model.description;
+                    const badgeHtml = isRecommended
+                      ? `<span class="cc-voice-badge is-rec">${t("推荐")}</span>`
+                      : isLightweight
+                        ? `<span class="cc-voice-badge">${t("轻量")}</span>`
+                        : "";
+                    return `
+                      <div class="cc-voice-model-card ${isActive ? "is-selected" : ""}" data-voice-model="${this.escapeHtml(model.id)}">
+                        <div class="cc-voice-model-top">
+                          <div class="cc-voice-model-meta">
+                            <div class="cc-voice-model-title">
+                              <strong>${this.escapeHtml(model.name)}</strong>
+                              ${badgeHtml}
+                              <span class="cc-voice-size">${t("约 {size} MB", { size: model.sizeMb })}</span>
+                            </div>
+                            <div class="cc-voice-model-desc">${this.escapeHtml(desc)}</div>
+                          </div>
+                          <div class="cc-voice-model-actions">
+                            ${
+                              model.installed
+                                ? `${
+                                    isActive
+                                      ? `<span class="cc-voice-active-pill">${t("当前使用")}</span>`
+                                      : `<button type="button" class="cc-btn-secondary" data-voice-select="${this.escapeHtml(model.id)}" ${isBusy ? "disabled" : ""}>${t("设为当前")}</button>`
+                                  }
+                                  <button type="button" class="cc-btn-danger" data-voice-delete="${this.escapeHtml(model.id)}" ${isBusy ? "disabled" : ""}>${t("删除")}</button>`
+                                : isDownloadingThis
+                                  ? `<span class="cc-voice-dl-label">${isExtracting ? t("正在校验并解压模型…") : t("下载中 {percent}%", { percent: pct })}</span>`
+                                  : `<button type="button" class="cc-btn-primary" data-voice-download="${this.escapeHtml(model.id)}" ${isBusy ? "disabled" : ""}>${t("下载")}</button>`
+                            }
+                          </div>
+                        </div>
+                        ${
+                          isDownloadingThis
+                            ? `<div class="cc-voice-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+                                 <div class="cc-voice-progress-fill" style="width: ${pct}%"></div>
+                               </div>`
+                            : ""
+                        }
+                      </div>
+                    `;
+                  })
+                  .join("")}
+              </div>`
+        }
+
+        <div class="cc-voice-dir-group">
+          <label for="settings-voice-custom-dir">${t("自定义本地模型目录（含 *.onnx 与 tokens.txt）")}</label>
+          <div class="cc-voice-dir-row">
+            <input
+              id="settings-voice-custom-dir"
+              class="cc-input"
+              type="text"
+              placeholder="/path/to/sherpa-onnx-model"
+              value="${this.escapeHtml(customDirValue)}"
+            />
+            <button type="button" class="cc-btn-secondary" id="btn-voice-apply-dir" ${isBusy ? "disabled" : ""}>${t("应用目录")}</button>
+            ${
+              status?.customModelDir
+                ? `<button type="button" class="cc-btn-secondary" id="btn-voice-clear-dir" ${isBusy ? "disabled" : ""}>${t("恢复默认")}</button>`
+                : ""
+            }
+          </div>
+        </div>
+
+        ${
+          this.voiceSettingsMessage
+            ? `<div class="cc-update-status ${this.voiceSettingsMessage.isError ? "is-error" : ""}" id="voice-settings-message">${this.escapeHtml(this.voiceSettingsMessage.text)}</div>`
+            : ""
+        }
+        <p class="cc-field-hint">${t("离线推理在独立子进程中按需运行，空闲 90 秒后自动退出并释放全部内存（待机 0 MB 占用）。")}</p>
       </div>
     `;
   }
@@ -5335,6 +5889,40 @@ export class MenuMijiaWindowsApp {
 
     this.root.querySelector("#btn-start-qr")?.addEventListener("click", () => {
       void this.startXiaomiQRLogin();
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-voice-download]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const modelId = btn.dataset.voiceDownload;
+        if (modelId) void this.downloadVoiceModel(modelId);
+      });
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-voice-select]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const modelId = btn.dataset.voiceSelect;
+        if (modelId) void this.selectVoiceModel(modelId);
+      });
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-voice-delete]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const modelId = btn.dataset.voiceDelete;
+        if (modelId) void this.deleteVoiceModel(modelId);
+      });
+    });
+
+    this.root.querySelector<HTMLInputElement>("#settings-voice-custom-dir")?.addEventListener("input", (event) => {
+      this.voiceCustomDirDraft = (event.target as HTMLInputElement).value;
+    });
+
+    this.root.querySelector("#btn-voice-apply-dir")?.addEventListener("click", () => {
+      const input = this.root.querySelector<HTMLInputElement>("#settings-voice-custom-dir");
+      void this.applyCustomVoiceDir(input?.value ?? this.voiceCustomDirDraft ?? null);
+    });
+
+    this.root.querySelector("#btn-voice-clear-dir")?.addEventListener("click", () => {
+      void this.applyCustomVoiceDir(null);
     });
 
     const closeOnboarding = () => {

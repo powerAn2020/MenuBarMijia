@@ -571,7 +571,7 @@ export class HomeAssistantClient {
     private readonly token: string,
     private readonly invoke: HAInvoke = async (command, args) => {
       if (!window.__TAURI_INTERNALS__?.invoke)
-        throw new Error("Home Assistant requires the Windows app");
+        throw new Error("Home Assistant requires the Tauri desktop app");
       return window.__TAURI_INTERNALS__.invoke(command, args);
     },
   ) {}

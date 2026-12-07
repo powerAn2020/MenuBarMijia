@@ -8,6 +8,8 @@
  * allowlist includes `api.github.com` (#29).
  */
 
+import { isLinuxDesktopUserAgent } from "./platform.js";
+
 export const UPDATE_RELEASES_URL =
   "https://api.github.com/repos/jryang1997/MenuBarMijia/releases/latest";
 export const UPDATE_RELEASES_PAGE = "https://github.com/jryang1997/MenuBarMijia/releases/latest";
@@ -15,8 +17,8 @@ export const UPDATE_STORAGE_KEY = "menumijia.windows.update.v1";
 /** Offline Ed25519 public key (ADR-0005), shared with `UpdateChecker.updateSigningPublicKeyBase64` on macOS. */
 export const UPDATE_SIGNING_PUBLIC_KEY_BASE64 = "rLwWXuP0sOZvgd/KusLTTmBXN9DAZ9EzPBNhFSn9yUo=";
 
-export interface WindowsInstallerAsset {
-  /** Asset file name, e.g. `MenuBarMijia-1.1.4-windows-x64-setup.exe`. */
+export interface InstallerAsset {
+  /** Asset file name, e.g. `MenuBarMijia-1.1.5-linux-x86_64.AppImage`. */
   readonly name: string;
   /** Direct download URL under https://github.com/jryang1997/MenuBarMijia/releases/download/... */
   readonly downloadURL: string;
@@ -30,6 +32,9 @@ export interface WindowsInstallerAsset {
   readonly signatureURL: string;
 }
 
+/** Kept as an alias for Windows-specific callers and existing fixtures. */
+export type WindowsInstallerAsset = InstallerAsset;
+
 export interface GitHubRelease {
   /** Version without the leading `v`, e.g. `1.0.7`. */
   readonly version: string;
@@ -39,8 +44,8 @@ export interface GitHubRelease {
   readonly htmlURL: string;
   /** Optional release notes markdown (`body`). */
   readonly notes?: string;
-  /** Optional verified Windows installer asset (`.exe` preferred over `.msi`). */
-  readonly installerAsset?: WindowsInstallerAsset;
+  /** Optional verified platform installer asset (`.AppImage` on Linux, `.exe` preferred on Windows). */
+  readonly installerAsset?: InstallerAsset;
 }
 
 export interface UpdateState {
@@ -111,9 +116,9 @@ function buildValidatedInstallerAsset(params: {
   rawSha256: unknown;
   rawChecksumURL: unknown;
   rawSignatureURL?: unknown;
-}): WindowsInstallerAsset | null {
+}): InstallerAsset | null {
   const name = typeof params.rawName === "string" ? params.rawName.trim() : "";
-  if (!name || /[\\/:]|\.\./.test(name) || !/\.(?:exe|msi)$/i.test(name)) return null;
+  if (!name || /[\\/:]|\.\./.test(name) || !/\.(?:exe|msi|appimage)$/i.test(name)) return null;
   const downloadURL = typeof params.rawDownloadURL === "string" ? params.rawDownloadURL.trim() : "";
   if (!RELEASE_DOWNLOAD_URL_PATTERN.test(downloadURL)) return null;
   const sizeBytes =
@@ -135,7 +140,7 @@ function buildValidatedInstallerAsset(params: {
   return { name, downloadURL, sizeBytes, sha256, checksumURL, signatureURL };
 }
 
-function parseInstallerAssetRecord(raw: unknown): WindowsInstallerAsset | null {
+function parseInstallerAssetRecord(raw: unknown): InstallerAsset | null {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
   const record = raw as Record<string, unknown>;
   return buildValidatedInstallerAsset({
@@ -193,6 +198,52 @@ export function selectWindowsInstallerAsset(rawAssets: unknown): WindowsInstalle
   return exeCandidate ?? msiCandidate;
 }
 
+/** Selects the verified installer matching the current desktop platform. */
+export function selectPlatformInstallerAsset(
+  rawAssets: unknown,
+  userAgent = typeof navigator === "undefined" ? "" : navigator.userAgent,
+): InstallerAsset | null {
+  if (isLinuxDesktopUserAgent(userAgent)) {
+    if (!Array.isArray(rawAssets)) return null;
+    const sidecarByBaseName = new Map<string, string>();
+    const signatureByBaseName = new Map<string, string>();
+    for (const item of rawAssets) {
+      if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const name = typeof rec["name"] === "string" ? rec["name"].trim() : "";
+      const url = typeof rec["browser_download_url"] === "string" ? rec["browser_download_url"].trim() : "";
+      if (!RELEASE_DOWNLOAD_URL_PATTERN.test(url)) continue;
+      const lower = name.toLowerCase();
+      if (lower.endsWith(".sha256")) sidecarByBaseName.set(lower.slice(0, -7), url);
+      if (lower.endsWith(".ed25519.sig")) signatureByBaseName.set(lower.slice(0, -12), url);
+    }
+    const candidates: InstallerAsset[] = [];
+    for (const item of rawAssets) {
+      if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const name = typeof rec["name"] === "string" ? rec["name"].trim() : "";
+      const lower = name.toLowerCase();
+      if (!lower.endsWith(".appimage")) continue;
+      const candidate = buildValidatedInstallerAsset({
+        rawName: name,
+        rawDownloadURL: rec["browser_download_url"],
+        rawSizeBytes: rec["size"],
+        rawSha256: rec["digest"],
+        rawChecksumURL: sidecarByBaseName.get(lower) ?? null,
+        rawSignatureURL: signatureByBaseName.get(lower) ?? null,
+      });
+      if (candidate) candidates.push(candidate);
+    }
+    const compatible = candidates.filter((candidate) => !/(?:arm64|aarch64|armhf|riscv64)/i.test(candidate.name));
+    return (
+      compatible.find((candidate) => /(?:x86_64|amd64|x64)/i.test(candidate.name)) ??
+      compatible[0] ??
+      null
+    );
+  }
+  return selectWindowsInstallerAsset(rawAssets);
+}
+
 /** Parses `GET /repos/.../releases/latest`; rejects drafts/odd payloads without a tag. */
 export function parseLatestRelease(body: string): GitHubRelease | null {
   let parsed: unknown;
@@ -209,7 +260,7 @@ export function parseLatestRelease(body: string): GitHubRelease | null {
   const rawURL = typeof record["html_url"] === "string" ? record["html_url"].trim() : "";
   const htmlURL = /^https:\/\/github\.com\/[^\s]+$/i.test(rawURL) ? rawURL : UPDATE_RELEASES_PAGE;
   const notes = typeof record["body"] === "string" ? record["body"].trim() : "";
-  const installerAsset = selectWindowsInstallerAsset(record["assets"]);
+  const installerAsset = selectPlatformInstallerAsset(record["assets"]);
   return {
     version,
     tag,

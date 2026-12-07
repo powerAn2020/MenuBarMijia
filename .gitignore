@@ -27,6 +27,8 @@ nas/components/*.zip
 
 # 发布产物与前端/Rust编译缓存
 dist/
+dist-linux/
+dist-windows/
 node_modules/
 windows/src-tauri/target/
 windows/src-tauri/gen/
