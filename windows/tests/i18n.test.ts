@@ -121,6 +121,19 @@ describe("text catalog (#52)", () => {
       assert.equal(speechLocale(), "zh-CN");
     });
   });
+
+  it("translates Linux local offline voice settings and states", () => {
+    withLanguage("en", () => {
+      assert.equal(t("本地离线语音（sherpa-onnx）"), "Local Offline Voice (sherpa-onnx)");
+      assert.equal(t("约 {size} MB", { size: 228 }), "~228 MB");
+      assert.equal(t("下载中 {percent}%", { percent: 45 }), "Downloading 45%");
+      assert.match(t("离线推理在独立子进程中按需运行，空闲 90 秒后自动退出并释放全部内存（待机 0 MB 占用）。"), /90 s/);
+    });
+    withLanguage("zh-Hans", () => {
+      assert.equal(t("本地离线语音（sherpa-onnx）"), "本地离线语音（sherpa-onnx）");
+      assert.equal(t("约 {size} MB", { size: 75 }), "约 75 MB");
+    });
+  });
 });
 
 describe("temperature units (#52)", () => {

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["appimage"],
+    "category": "Utility",
+    "shortDescription": "Mi Home & Home Assistant desktop control center",
+    "longDescription": "MenuBarMijia desktop tray control center for Mi Home cloud devices and Home Assistant.",
+    "linux": {
+      "deb": {
+        "depends": [
+          "zenity | kdialog"
+        ]
+      }
+    }
+  }
+}

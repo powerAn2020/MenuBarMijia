@@ -1,9 +1,9 @@
 /**
- * Windows credential store boundary (#28).
+ * Desktop credential store boundary (#28).
  *
  * Secrets never belong in WebView `localStorage`: every process running as the
- * signed-in user can read that file. They live in the Windows Credential
- * Manager through the `secure_store_*` Tauri commands; this module is the only
+ * signed-in user can read that file. They live in the platform credential
+ * store through the `secure_store_*` Tauri commands; this module is the only
  * place that knows the credential names and how they map to settings fields.
  *
  * `sanitizeSettingsForStorage` is deliberately pure so tests can prove that a
@@ -161,7 +161,7 @@ export async function secureStoreDelete(
 }
 
 /**
- * Writes credentials to the Windows Credential Manager only when they changed.
+ * Writes credentials to the platform desktop keyring only when they changed.
  * The cache is per instance so a cloud refresh that saves cached devices does
  * not rewrite the credential store every few seconds.
  */
